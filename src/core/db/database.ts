@@ -77,6 +77,15 @@ export interface WishlistOverlap {
   status: MatchStatus | null;
 }
 
+export interface CatalogCacheEntry {
+  provider: string;
+  externalId: string;
+  isGame: boolean;
+  title: string | null;
+  imageUrl: string | null;
+  storeUrl: string | null;
+}
+
 export class AppDatabase {
   public readonly db: DatabaseSync;
   public readonly cipher: SecretCipher;
@@ -149,6 +158,17 @@ export class AppDatabase {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_catalog_cache (
+        provider TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        is_game INTEGER NOT NULL,
+        title TEXT,
+        image_url TEXT,
+        store_url TEXT,
+        cached_at TEXT NOT NULL,
+        PRIMARY KEY (provider, external_id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_games_provider ON games(provider);
@@ -558,5 +578,64 @@ export class AppDatabase {
       stmt.run(key, String(value), now);
     }
     return this.getSettings();
+  }
+
+  // --- Provider Catalog Cache ---
+
+  getCatalogCacheMap(provider: string): Map<string, CatalogCacheEntry> {
+    const rows = this.db
+      .prepare(
+        `SELECT provider, external_id, is_game, title, image_url, store_url
+         FROM provider_catalog_cache
+         WHERE provider = ?`,
+      )
+      .all(provider) as unknown as {
+      provider: string;
+      external_id: string;
+      is_game: number;
+      title: string | null;
+      image_url: string | null;
+      store_url: string | null;
+    }[];
+
+    const map = new Map<string, CatalogCacheEntry>();
+    for (const row of rows) {
+      map.set(row.external_id, {
+        provider: row.provider,
+        externalId: row.external_id,
+        isGame: Boolean(row.is_game),
+        title: row.title,
+        imageUrl: row.image_url,
+        storeUrl: row.store_url,
+      });
+    }
+    return map;
+  }
+
+  upsertCatalogCache(entries: CatalogCacheEntry[]): void {
+    if (entries.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO provider_catalog_cache (
+         provider, external_id, is_game, title, image_url, store_url, cached_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(provider, external_id) DO UPDATE SET
+         is_game = excluded.is_game,
+         title = excluded.title,
+         image_url = excluded.image_url,
+         store_url = excluded.store_url,
+         cached_at = excluded.cached_at`,
+    );
+    for (const entry of entries) {
+      stmt.run(
+        entry.provider,
+        entry.externalId,
+        entry.isGame ? 1 : 0,
+        entry.title ?? null,
+        entry.imageUrl ?? null,
+        entry.storeUrl ?? null,
+        now,
+      );
+    }
   }
 }

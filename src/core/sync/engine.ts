@@ -582,6 +582,9 @@ export class SyncEngine {
           onProgress,
         );
 
+        const syncedInThisRun = new Set<number>();
+        const wouldSyncInThisRun = new Set<number>();
+
         for (const game of gamesToApply) {
           if (this.cancelRequested) break;
           const appId = game.steam_app_id!;
@@ -596,14 +599,24 @@ export class SyncEngine {
             summary.alreadyIgnored += 1;
             this.progress.stats.alreadyIgnored = summary.alreadyIgnored;
           } else if (dryRun) {
-            summary.wouldSync += 1;
-            this.progress.stats.wouldSync = summary.wouldSync;
+            if (!wouldSyncInThisRun.has(appId)) {
+              wouldSyncInThisRun.add(appId);
+              summary.wouldSync += 1;
+              this.progress.stats.wouldSync = summary.wouldSync;
+            }
+          } else if (syncedInThisRun.has(appId)) {
+            // Same Steam AppID already marked earlier in this run (e.g. owned on both GOG & Epic)
+            this.db.updateMatchStatus(game.id, 'synced', {
+              syncedToSteamAt: new Date().toISOString(),
+              error: null,
+            });
           } else {
             try {
               if (this.steamPostDelayMs > 0 && summary.newlySynced > 0) {
                 await sleep(this.steamPostDelayMs);
               }
               await this.steam.markPlayedOnAnotherPlatform(storeSession, appId);
+              syncedInThisRun.add(appId);
               const nowIso = new Date().toISOString();
               this.db.updateMatchStatus(game.id, 'synced', { syncedToSteamAt: nowIso, error: null });
               summary.newlySynced += 1;

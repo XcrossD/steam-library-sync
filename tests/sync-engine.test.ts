@@ -373,4 +373,30 @@ describe('SyncEngine', () => {
       h.db.close();
     }
   });
+
+  it('deduplicates same-run Steam AppID posts when the same game is owned on GOG and Epic', async () => {
+    const h = setupHarness({
+      gogGames: [{ provider: 'gog', externalId: 'g1', title: 'The Outer Worlds' }],
+      epicGames: [{ provider: 'epic', externalId: 'e1', title: 'The Outer Worlds' }],
+      matches: {
+        'The Outer Worlds': { appId: 578650, name: 'The Outer Worlds', confidence: 1.0 },
+      },
+    });
+
+    try {
+      const dry = await h.engine.runSync({ dryRun: true });
+      expect(dry.wouldSync).toBe(1);
+      expect(h.markedAppIds).toHaveLength(0);
+
+      const live = await h.engine.runSync({ dryRun: false });
+      expect(live.newlySynced).toBe(1);
+      expect(h.markedAppIds).toEqual([578650]);
+
+      const rows = h.db.listGames({ search: 'The Outer Worlds' });
+      expect(rows).toHaveLength(2);
+      expect(rows.every((r) => r.status === 'synced')).toBe(true);
+    } finally {
+      h.db.close();
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import type { AppDatabase } from '../db/database.js';
+import type { AppDatabase, CatalogCacheEntry } from '../db/database.js';
 import { logger } from '../logger.js';
 import {
   AuthExpiredError,
@@ -366,27 +366,84 @@ export class EpicProvider implements LibraryProvider {
       cursor = data.responseMetadata?.nextCursor;
     } while (cursor);
 
-    const batches: { namespace: string; chunk: string[] }[] = [];
+    // Load catalog cache and seed from any already-imported games so upgrading avoids re-fetching everything
+    const cache = this.db.getCatalogCacheMap(this.id);
+    const seedEntries: CatalogCacheEntry[] = [];
+    for (const existing of this.db.listGames({ provider: this.id })) {
+      if (!cache.has(existing.external_id)) {
+        const entry: CatalogCacheEntry = {
+          provider: this.id,
+          externalId: existing.external_id,
+          isGame: true,
+          title: existing.title,
+          imageUrl: existing.image_url,
+          storeUrl: existing.store_url,
+        };
+        cache.set(existing.external_id, entry);
+        seedEntries.push(entry);
+      }
+    }
+    if (seedEntries.length > 0) {
+      this.db.upsertCatalogCache(seedEntries);
+    }
+
+    const games: OwnedGame[] = [];
+    const seenIds = new Set<string>();
+    const uncachedByNamespace = new Map<string, string[]>();
+    let cachedGameCount = 0;
+
     for (const [namespace, itemIdSet] of byNamespace.entries()) {
-      const itemIds = Array.from(itemIdSet);
+      for (const itemId of itemIdSet) {
+        const externalId = `${namespace}:${itemId}`;
+        const cached = cache.get(externalId);
+        if (cached) {
+          if (cached.isGame && cached.title && !seenIds.has(itemId)) {
+            seenIds.add(itemId);
+            cachedGameCount += 1;
+            games.push({
+              provider: this.id,
+              externalId: cached.externalId,
+              title: cached.title,
+              imageUrl: cached.imageUrl ?? undefined,
+              storeUrl: cached.storeUrl ?? undefined,
+            });
+          }
+          continue;
+        }
+        const list = uncachedByNamespace.get(namespace) ?? [];
+        list.push(itemId);
+        uncachedByNamespace.set(namespace, list);
+      }
+    }
+
+    const batches: { namespace: string; chunk: string[] }[] = [];
+    for (const [namespace, itemIds] of uncachedByNamespace.entries()) {
       for (let i = 0; i < itemIds.length; i += 50) {
         batches.push({ namespace, chunk: itemIds.slice(i, i + 50) });
       }
     }
 
     const totalBatches = batches.length;
-    const games: OwnedGame[] = [];
-    const seenIds = new Set<string>();
+    const newCacheEntries: CatalogCacheEntry[] = [];
+    let newlyFetchedCount = 0;
     let doneBatches = 0;
     let nextIndex = 0;
 
-    if (totalBatches > 0) {
+    if (totalBatches === 0) {
+      onProgress?.({
+        stage: 'Loaded Epic Games library from cache',
+        completed: 1,
+        total: 1,
+        itemsSoFar: games.length,
+        detail: `${games.length} games (0 new catalog lookups)`,
+      });
+    } else {
       onProgress?.({
         stage: 'Loading Epic Games catalog',
         completed: 0,
         total: totalBatches,
-        itemsSoFar: 0,
-        detail: `Batch 0 / ${totalBatches} (0 games)`,
+        itemsSoFar: games.length,
+        detail: `Batch 0 / ${totalBatches} (${cachedGameCount} cached, 0 new)`,
       });
     }
 
@@ -427,16 +484,54 @@ export class EpicProvider implements LibraryProvider {
               response,
               `Epic catalog lookup (${namespace})`,
             );
+            const returnedIds = new Set<string>();
             for (const item of Object.values(catalogMap)) {
+              returnedIds.add(item.id);
+              const externalId = `${item.namespace}:${item.id}`;
+              if (!isBaseGameItem(item)) {
+                newCacheEntries.push({
+                  provider: this.id,
+                  externalId,
+                  isGame: false,
+                  title: item.title?.trim() ?? null,
+                  imageUrl: null,
+                  storeUrl: null,
+                });
+                continue;
+              }
+              const title = item.title!.trim();
+              const imageUrl = pickEpicImage(item);
+              newCacheEntries.push({
+                provider: this.id,
+                externalId,
+                isGame: true,
+                title,
+                imageUrl: imageUrl ?? null,
+                storeUrl: null,
+              });
               if (seenIds.has(item.id)) continue;
-              if (!isBaseGameItem(item)) continue;
               seenIds.add(item.id);
+              newlyFetchedCount += 1;
               games.push({
                 provider: this.id,
-                externalId: `${item.namespace}:${item.id}`,
-                title: item.title!.trim(),
-                imageUrl: pickEpicImage(item),
+                externalId,
+                title,
+                imageUrl,
               });
+            }
+
+            // Cache missing IDs as non-game so we don't re-query them every sync
+            for (const requestedId of chunk) {
+              if (!returnedIds.has(requestedId)) {
+                newCacheEntries.push({
+                  provider: this.id,
+                  externalId: `${namespace}:${requestedId}`,
+                  isGame: false,
+                  title: null,
+                  imageUrl: null,
+                  storeUrl: null,
+                });
+              }
             }
           }
         } catch (err) {
@@ -459,7 +554,13 @@ export class EpicProvider implements LibraryProvider {
     const workerCount = Math.min(CONCURRENCY, totalBatches);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-    logger.info(`Fetched ${games.length} owned games from Epic Games`);
+    if (newCacheEntries.length > 0) {
+      this.db.upsertCatalogCache(newCacheEntries);
+    }
+
+    logger.info(
+      `Fetched ${games.length} owned games from Epic Games (${cachedGameCount} cached, ${newlyFetchedCount} newly fetched)`,
+    );
     return games;
   }
 }

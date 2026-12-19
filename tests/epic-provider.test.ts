@@ -142,4 +142,99 @@ describe('EpicProvider', () => {
       db.close();
     }
   });
+
+  it('uses provider catalog cache to skip known games and DLCs on subsequent fetches', async () => {
+    const catalogCalls: string[] = [];
+    let includeNewGame = false;
+
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const s = String(url);
+      if (s.includes('library-service')) {
+        const records = [
+          { namespace: 'ns1', catalogItemId: 'game1' },
+          { namespace: 'ns1', catalogItemId: 'dlc1' },
+        ];
+        if (includeNewGame) {
+          records.push({ namespace: 'ns2', catalogItemId: 'game2' });
+        }
+        return new Response(JSON.stringify({ records }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      catalogCalls.push(s);
+      if (s.includes('/ns1/')) {
+        return new Response(
+          JSON.stringify({
+            game1: {
+              id: 'game1',
+              namespace: 'ns1',
+              title: 'Cached Game',
+              categories: [{ path: 'games' }],
+            },
+            dlc1: {
+              id: 'dlc1',
+              namespace: 'ns1',
+              title: 'Some DLC',
+              categories: [{ path: 'addons' }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          game2: {
+            id: 'game2',
+            namespace: 'ns2',
+            title: 'Brand New Game',
+            categories: [{ path: 'games' }],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const db = createDb();
+    try {
+      db.saveCredential(
+        'epic',
+        {
+          accessToken: 'valid-token',
+          refreshToken: 'refresh-token',
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          accountId: 'acc123',
+        },
+        'TestUser',
+      );
+      const provider = new EpicProvider(db);
+
+      // First run: fetches ns1 (1 game + 1 DLC)
+      const first = await provider.fetchOwnedGames();
+      expect(first.map((g) => g.title)).toEqual(['Cached Game']);
+      expect(catalogCalls).toHaveLength(1);
+
+      // Second run with a new entitlement: skips ns1 completely, only calls catalog for ns2
+      includeNewGame = true;
+      catalogCalls.length = 0;
+      const events: string[] = [];
+      const second = await provider.fetchOwnedGames((p) => events.push(p.stage));
+      expect(second.map((g) => g.title).sort()).toEqual(['Brand New Game', 'Cached Game']);
+      expect(catalogCalls).toHaveLength(1);
+      expect(catalogCalls[0]).toContain('/ns2/');
+
+      // Third run with no changes: zero catalog calls
+      catalogCalls.length = 0;
+      const thirdEvents: string[] = [];
+      const third = await provider.fetchOwnedGames((p) => thirdEvents.push(p.stage));
+      expect(third).toHaveLength(2);
+      expect(catalogCalls).toHaveLength(0);
+      expect(thirdEvents).toContain('Loaded Epic Games library from cache');
+    } finally {
+      db.close();
+    }
+  });
 });
