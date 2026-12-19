@@ -5,6 +5,7 @@ import {
   ClipboardCheck,
   ExternalLink,
   Gamepad2,
+  HelpCircle,
   LayoutDashboard,
   Library,
   Link2,
@@ -40,6 +41,8 @@ export default function App() {
   const [status, setStatus] = useState<AppStatusResponse | null>(null);
   const [runs, setRuns] = useState<SyncRunRecord[]>([]);
   const [source, setSource] = useState<'all' | 'gog' | 'epic'>('all');
+  const [rematch, setRematch] = useState(false);
+  const [showReviewConfirm, setShowReviewConfirm] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [removingWishlistId, setRemovingWishlistId] = useState<number | null>(null);
@@ -124,20 +127,29 @@ export default function App() {
     return () => clearInterval(interval);
   }, [status?.syncRunning, status?.wishlistRemovalProgress?.running, refresh]);
 
-  const triggerSync = async (dryRun: boolean, rematch = false) => {
+  const triggerSync = async (dryRun: boolean, useRematch = false) => {
     setStarting(true);
     setCancelling(false);
     try {
       await apiRequest<{ started: boolean; progress: SyncProgress }>('/api/sync', {
         method: 'POST',
-        body: JSON.stringify({ dryRun, rematch, source }),
+        body: JSON.stringify({ dryRun, rematch: useRematch, source }),
       });
+      setRematch(false);
       wasRunningRef.current = true;
       await refresh();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to start sync');
     } finally {
       setStarting(false);
+    }
+  };
+
+  const handleSyncNowClick = () => {
+    if (pendingCount > 0) {
+      setShowReviewConfirm(true);
+    } else {
+      void triggerSync(false, rematch);
     }
   };
 
@@ -473,23 +485,36 @@ export default function App() {
                   <option value="gog">GOG Only</option>
                   <option value="epic">Epic Only</option>
                 </select>
+                <label className="group relative inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-2 text-sm text-slate-300 select-none">
+                  <input
+                    type="checkbox"
+                    checked={rematch}
+                    onChange={(e) => setRematch(e.target.checked)}
+                    disabled={isRunning || starting}
+                    className="rounded border-slate-600 bg-slate-950 text-sky-500 disabled:opacity-50"
+                  />
+                  <span>Re-match</span>
+                  <span
+                    className="inline-flex text-slate-400 hover:text-sky-300"
+                    title="Re-checks existing Pending Review and Unmatched games using Wikidata, optional IGDB, and Steam search. Already matched or synced games are skipped."
+                  >
+                    <HelpCircle className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="pointer-events-none absolute bottom-full right-0 z-20 mb-2 hidden w-72 rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs font-normal leading-relaxed text-slate-200 shadow-xl group-hover:block">
+                    Re-checks existing <strong>Pending Review</strong> and{' '}
+                    <strong>Unmatched</strong> games using Wikidata, optional IGDB, and Steam
+                    search. Already matched or synced games are skipped.
+                  </span>
+                </label>
                 <button
-                  onClick={() => triggerSync(true, true)}
-                  disabled={isRunning || starting}
-                  title="Re-run Wikidata, optional IGDB, and improved Steam matching on pending & unmatched games"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-sm font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
-                >
-                  <RefreshCw className="h-4 w-4" /> Re-match
-                </button>
-                <button
-                  onClick={() => triggerSync(true)}
+                  onClick={() => triggerSync(true, rematch)}
                   disabled={isRunning || starting}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                 >
                   <Play className="h-4 w-4" /> Dry Run
                 </button>
                 <button
-                  onClick={() => triggerSync(false)}
+                  onClick={handleSyncNowClick}
                   disabled={isRunning || starting}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                 >
@@ -612,6 +637,7 @@ export default function App() {
                           </td>
                           <td className="py-2.5 pr-4 text-xs text-slate-300">
                             {run.dry_run ? 'Dry Run' : 'Live'}
+                            {run.summary?.rematch ? ' (Re-match)' : ''}
                           </td>
                           <td className="py-2.5 pr-4">
                             <span
@@ -660,6 +686,58 @@ export default function App() {
 
         {tab === 'settings' && <SettingsTab onRefreshStatus={refresh} onNotify={notify} />}
       </main>
+
+      {showReviewConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="review-confirm-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 id="review-confirm-title" className="text-base font-semibold text-white">
+                  Unreviewed items in queue
+                </h3>
+                <p className="mt-1.5 text-sm text-slate-300">
+                  <strong>{pendingCount} game(s)</strong> in the Review Queue will not be synced
+                  until reviewed. All other matched games will still sync normally.
+                </p>
+              </div>
+            </div>
+            <div className="mt-6 flex flex-wrap justify-end gap-2">
+              <button
+                onClick={() => setShowReviewConfirm(false)}
+                className="rounded-lg border border-slate-700 px-3.5 py-2 text-sm text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  setShowReviewConfirm(false);
+                  setTab('reviews');
+                }}
+                className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-sm font-medium text-amber-200 hover:bg-amber-500/20"
+              >
+                Go to Review Queue
+              </button>
+              <button
+                onClick={() => {
+                  setShowReviewConfirm(false);
+                  void triggerSync(false, rematch);
+                }}
+                className="rounded-lg bg-sky-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-sky-500"
+              >
+                Sync Anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

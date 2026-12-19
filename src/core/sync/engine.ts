@@ -263,6 +263,7 @@ export class SyncEngine {
       runId,
       trigger,
       dryRun,
+      rematch,
       startedAt,
       finishedAt: startedAt,
       providersChecked: [],

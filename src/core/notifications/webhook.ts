@@ -6,6 +6,7 @@ export interface SyncRunSummary {
   runId: number;
   trigger: string;
   dryRun: boolean;
+  rematch?: boolean;
   startedAt: string;
   finishedAt: string;
   providersChecked: string[];
