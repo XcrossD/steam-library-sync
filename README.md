@@ -54,8 +54,6 @@ Then open `http://127.0.0.1:3847` (see **Remote Access & Security** below if run
 4. Click **Sync Now** to apply **"Played on another platform"** flags on Steam.
 5. In **Settings**, enable the **Built-in Cron Scheduler** and optional **Discord / ntfy** webhook alerts.
 
-> **Tip**: While the repository is private, GHCR requires `docker login ghcr.io`. Once the repository (and package visibility) is set to public, anyone can pull without logging in.
-
 ---
 
 ## Quick Start 2: Build from Source / Native Node.js (Linux, macOS, Windows)
