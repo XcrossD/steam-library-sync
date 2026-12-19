@@ -5,7 +5,8 @@ Sync your owned **GOG** and **Epic Games** libraries to **Steam** using Steam St
 ## Features
 
 - **Cross-device Steam Store badge**: Uses `ignore_reason=2` ("Played on another platform") rather than local `shortcuts.vdf`, so games are dimmed/badged on Steam Store across desktop, web, mobile, and Steam Deck without skewing your genre recommendations.
-- **Steam Wishlist Overlap alerts**: Flags games currently on your Steam Wishlist that you already own on GOG or Epic.
+- **Steam Wishlist Overlap alerts & one-click removal**: Flags games on your Steam Wishlist that you already own on GOG or Epic, with single-item and bulk **"Remove All from Wishlist"** cleanup (live progress bar + cancel).
+- **Multi-layer automatic game matching**: Auto-skips non-game extras (Goodie Packs, Dev Kits, ModKits, Soundtracks), bulk-resolves cross-store IDs via **Wikidata** (zero config!), guards against sequel mismatches (`The Outer Worlds` vs `The Outer Worlds 2`), and supports optional **IGDB v4** fallback in Settings.
 - **ArchiSteamFarm (ASF) safe**: Uses `steam-session` with `EAuthTokenPlatformType.WebBrowser` (web-only session). Never opens a `SteamClient` socket session, so it coexists cleanly with ASF on the same server.
 - **Web Dashboard + CLI**: Guided QR-code Steam login, step-by-step GOG/Epic OAuth setup, manual review queue for ambiguous matches, searchable library table with one-click **Undo**, and full CLI support.
 - **Scheduled sync & webhook alerts**: Built-in `node-cron` scheduler (or external `crontab` / `systemd` / Windows Task Scheduler) with optional **Discord**, **ntfy**, or generic JSON notifications when games sync, wishlist overlaps appear, or refresh tokens expire.

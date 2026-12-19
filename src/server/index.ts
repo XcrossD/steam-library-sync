@@ -71,6 +71,7 @@ export function createServer(ctx: AppContext): express.Express {
       scheduler: ctx.scheduler.getStatus(),
       syncRunning: ctx.engine.isRunning(),
       progress: ctx.engine.getProgress(),
+      wishlistRemovalProgress: ctx.engine.getWishlistRemovalProgress(),
     });
   });
 
@@ -297,13 +298,27 @@ export function createServer(ctx: AppContext): express.Express {
     }
   });
 
-  app.post('/api/wishlist/remove-all', async (_req, res) => {
-    try {
-      const result = await ctx.engine.removeAllWishlistOverlaps();
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  app.post('/api/wishlist/remove-all', (_req, res) => {
+    if (ctx.engine.isWishlistRemovalRunning()) {
+      res.status(409).json({ error: 'Wishlist removal is already in progress.' });
+      return;
     }
+    void ctx.engine.removeAllWishlistOverlaps().catch((err) => {
+      logger.error('Background wishlist removal failed', err);
+    });
+    res.status(202).json({
+      started: true,
+      progress: ctx.engine.getWishlistRemovalProgress(),
+    });
+  });
+
+  app.get('/api/wishlist/progress', (_req, res) => {
+    res.json({ progress: ctx.engine.getWishlistRemovalProgress() });
+  });
+
+  app.post('/api/wishlist/cancel', (_req, res) => {
+    const cancelling = ctx.engine.requestCancelWishlistRemoval();
+    res.json({ ok: true, cancelling });
   });
 
   app.get('/api/steam/search', async (req, res) => {
@@ -332,7 +347,33 @@ export function createServer(ctx: AppContext): express.Express {
       settings: ctx.db.getSettings(),
       scheduler: ctx.scheduler.getStatus(),
       authProtected: Boolean(ctx.env.webPassword),
+      igdb: ctx.igdb.getStatus(),
     });
+  });
+
+  app.put('/api/settings/igdb', (req, res) => {
+    try {
+      const body = z
+        .object({
+          clientId: z.string().min(1),
+          clientSecret: z.string().min(1),
+        })
+        .parse(req.body ?? {});
+      const status = ctx.igdb.configure(body.clientId, body.clientSecret);
+      res.json({ ok: true, igdb: status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/settings/igdb', (_req, res) => {
+    ctx.igdb.disconnect();
+    res.json({ ok: true, igdb: ctx.igdb.getStatus() });
+  });
+
+  app.post('/api/settings/igdb/test', async (_req, res) => {
+    const result = await ctx.igdb.testConnection();
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.put('/api/settings', (req, res) => {

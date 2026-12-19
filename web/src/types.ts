@@ -102,6 +102,26 @@ export interface SyncProgress {
   };
 }
 
+export interface WishlistRemovalProgress {
+  running: boolean;
+  completed: number;
+  total: number;
+  percent: number;
+  currentItem: string | null;
+  removed: number;
+  failed: number;
+  elapsedMs: number;
+  etaSeconds: number | null;
+  cancelRequested: boolean;
+  lastError: string | null;
+}
+
+export interface IgdbStatus {
+  configured: boolean;
+  clientId: string | null;
+  hasSecret: boolean;
+}
+
 export interface AppStatusResponse {
   providers: ProviderStatus[];
   counts: Record<string, number>;
@@ -110,6 +130,7 @@ export interface AppStatusResponse {
   scheduler: SchedulerStatus;
   syncRunning: boolean;
   progress: SyncProgress;
+  wishlistRemovalProgress: WishlistRemovalProgress;
 }
 
 export interface SteamCandidate {

@@ -300,4 +300,77 @@ describe('SyncEngine', () => {
       h.db.close();
     }
   });
+
+  it('auto-skips non-game titles and resolves Wikidata matches before calling Steam search', async () => {
+    const h = setupHarness({
+      gogGames: [
+        { provider: 'gog', externalId: '1', title: "Baldur's Gate 3 Goodie Pack" },
+        { provider: 'gog', externalId: '2', title: 'The Outer Worlds', storeUrl: 'https://www.gog.com/en/game/the_outer_worlds' },
+      ],
+      epicGames: [],
+      matches: {},
+    });
+
+    const wikidata = {
+      lookupBatch: vi.fn(async () =>
+        new Map([
+          [
+            2,
+            {
+              steamAppId: 578650,
+              steamName: 'The Outer Worlds',
+              source: 'wikidata_gog' as const,
+            },
+          ],
+        ]),
+      ),
+    };
+
+    const engineWithWd = new SyncEngine(
+      h.db,
+      // reuse registry via internal call: test via creating direct SyncEngine
+      (() => {
+        const reg = new ProviderRegistry();
+        reg.register(
+          createFakeProvider('gog', [
+            { provider: 'gog', externalId: '1', title: "Baldur's Gate 3 Goodie Pack" },
+            { provider: 'gog', externalId: '2', title: 'The Outer Worlds', storeUrl: 'https://www.gog.com/en/game/the_outer_worlds' },
+          ]),
+        );
+        return reg;
+      })(),
+      {
+        getStatus: () => ({ connected: true }),
+        getStoreSession: async () => ({
+          sessionId: 's',
+          steamLoginSecure: 'l',
+          cookieHeader: 'sessionid=s; steamLoginSecure=l',
+        }),
+        fetchUserData: async () => ({
+          ownedApps: new Set(),
+          ignoredApps: new Map(),
+          wishlist: new Set(),
+          ownedPackagesCount: 0,
+        }),
+        markPlayedOnAnotherPlatform: async () => {},
+        undoIgnore: async () => {},
+        removeFromWishlist: async () => ({ removed: true }),
+      },
+      { match: vi.fn(async () => ({ bestMatch: null, confidence: 0, status: 'unmatched' as const, candidates: [] })) } as unknown as SteamMatcher,
+      h.notifier,
+      0,
+      wikidata as never,
+    );
+
+    try {
+      const summary = await engineWithWd.runSync({ dryRun: true });
+      const goodie = h.db.listGames({ search: 'Goodie Pack' })[0];
+      const tow = h.db.listGames({ search: 'Outer Worlds' })[0];
+      expect(goodie.status).toBe('skipped');
+      expect(tow.steam_app_id).toBe(578650);
+      expect(summary.wouldSync).toBe(1);
+    } finally {
+      h.db.close();
+    }
+  });
 });

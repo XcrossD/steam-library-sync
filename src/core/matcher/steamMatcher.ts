@@ -1,6 +1,10 @@
 import type { MatchStatus, SteamCandidate } from '../db/database.js';
 import { logger } from '../logger.js';
-import { computeTitleSimilarity, stripEditionSuffix } from './normalizer.js';
+import {
+  computeTitleSimilarity,
+  sanitizeSteamSearchQuery,
+  stripEditionSuffix,
+} from './normalizer.js';
 
 const STEAM_SEARCH_URL = 'https://store.steampowered.com/api/storesearch/';
 
@@ -46,7 +50,7 @@ export class SteamMatcher {
   }
 
   async searchStore(term: string): Promise<SteamSearchItem[]> {
-    const clean = term.replace(/[™®©]/g, '').trim();
+    const clean = sanitizeSteamSearchQuery(term);
     if (!clean) return [];
 
     const url = `${STEAM_SEARCH_URL}?${new URLSearchParams({

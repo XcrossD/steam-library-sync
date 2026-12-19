@@ -1,7 +1,9 @@
 import type { AppDatabase, GameWithMatch, WishlistOverlap } from '../db/database.js';
 import { logger } from '../logger.js';
-import { normalizeTitle } from '../matcher/normalizer.js';
+import { isNonGameTitle, normalizeTitle } from '../matcher/normalizer.js';
+import type { IgdbClient } from '../matcher/igdb.js';
 import type { SteamMatcher } from '../matcher/steamMatcher.js';
+import type { WikidataMatcher } from '../matcher/wikidata.js';
 import type { SyncRunSummary, WebhookNotifier } from '../notifications/webhook.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { SteamClient, SteamStoreSession, SteamUserData } from '../providers/steam.js';
@@ -42,6 +44,20 @@ export interface SyncProgress {
   etaSeconds: number | null;
   cancelRequested: boolean;
   stats: SyncProgressStats;
+}
+
+export interface WishlistRemovalProgress {
+  running: boolean;
+  completed: number;
+  total: number;
+  percent: number;
+  currentItem: string | null;
+  removed: number;
+  failed: number;
+  elapsedMs: number;
+  etaSeconds: number | null;
+  cancelRequested: boolean;
+  lastError: string | null;
 }
 
 export interface SyncOptions {
@@ -101,12 +117,33 @@ function idleProgress(): SyncProgress {
   };
 }
 
+function idleWishlistProgress(): WishlistRemovalProgress {
+  return {
+    running: false,
+    completed: 0,
+    total: 0,
+    percent: 0,
+    currentItem: null,
+    removed: 0,
+    failed: 0,
+    elapsedMs: 0,
+    etaSeconds: null,
+    cancelRequested: false,
+    lastError: null,
+  };
+}
+
 export class SyncEngine {
   private running = false;
   private cancelRequested = false;
   private runStartedMs = 0;
   private phaseStartedMs = 0;
   private progress: SyncProgress = idleProgress();
+
+  private wishlistRunning = false;
+  private wishlistCancelRequested = false;
+  private wishlistStartedMs = 0;
+  private wishlistProgress: WishlistRemovalProgress = idleWishlistProgress();
 
   constructor(
     private readonly db: AppDatabase,
@@ -115,6 +152,8 @@ export class SyncEngine {
     private readonly matcher: SteamMatcher,
     private readonly notifier: WebhookNotifier,
     private readonly steamPostDelayMs = 600,
+    private readonly wikidata?: WikidataMatcher,
+    private readonly igdb?: IgdbClient,
   ) {}
 
   isRunning(): boolean {
@@ -345,52 +384,137 @@ export class SyncEngine {
 
       let matchedCount = 0;
       if (gamesToMatch.length > 0 && !this.cancelRequested) {
-        this.updatePhase(
-          'matching_games',
-          'Matching games on Steam Store',
-          0,
-          gamesToMatch.length,
-          gamesToMatch[0].title,
-          onProgress,
-        );
-
+        // Layer 0: Auto-skip obvious non-game extras (Goodie Packs, Dev Kits, ModKits, Soundtracks, etc.)
+        const candidateGames: GameWithMatch[] = [];
         for (const game of gamesToMatch) {
-          if (this.cancelRequested) break;
-          this.progress.currentItem = game.title;
-          try {
-            const outcome = await this.matcher.match(game.title, settings.autoSyncConfidence);
+          if (isNonGameTitle(game.title)) {
             this.db.saveMatch({
               gameId: game.id,
-              steamAppId: outcome.bestMatch?.appId ?? null,
-              steamName: outcome.bestMatch?.name ?? null,
-              steamImageUrl: outcome.bestMatch?.imageUrl ?? null,
-              confidence: outcome.confidence,
-              status: outcome.status,
-              candidates: outcome.candidates,
+              steamAppId: null,
+              steamName: null,
+              confidence: 0,
+              status: 'skipped',
             });
-            summary.newlyMatched += 1;
-            this.progress.stats.newlyMatched = summary.newlyMatched;
-            if (outcome.status === 'auto_matched') {
-              this.progress.stats.autoMatched += 1;
-            } else if (outcome.status === 'pending_review') {
-              this.progress.stats.pendingReview += 1;
-            } else {
-              this.progress.stats.unmatched += 1;
-            }
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            summary.errors.push(`Match failed for "${game.title}": ${message}`);
-            logger.warn(`Match failed for "${game.title}": ${message}`);
+            logger.debug(`Auto-skipped non-game item: "${game.title}"`);
+          } else {
+            candidateGames.push(game);
           }
-          matchedCount += 1;
+        }
+
+        // Layer 1: Bulk Wikidata cross-store lookup (GOG slugs & unambiguous labels/aliases)
+        let remainingToMatch = candidateGames;
+        if (this.wikidata && candidateGames.length > 0 && !this.cancelRequested) {
+          this.updatePhase(
+            'matching_games',
+            'Looking up cross-store IDs on Wikidata...',
+            0,
+            0,
+            `${candidateGames.length} game(s)`,
+            onProgress,
+          );
+          const wdMatches = await this.wikidata.lookupBatch(
+            candidateGames.map((g) => ({
+              id: g.id,
+              provider: g.provider,
+              title: g.title,
+              storeUrl: g.store_url,
+            })),
+          );
+          if (wdMatches.size > 0) {
+            remainingToMatch = [];
+            for (const game of candidateGames) {
+              const hit = wdMatches.get(game.id);
+              if (hit) {
+                this.db.saveMatch({
+                  gameId: game.id,
+                  steamAppId: hit.steamAppId,
+                  steamName: hit.steamName,
+                  confidence: 1.0,
+                  status: 'auto_matched',
+                });
+                summary.newlyMatched += 1;
+                this.progress.stats.newlyMatched = summary.newlyMatched;
+                this.progress.stats.autoMatched += 1;
+              } else {
+                remainingToMatch.push(game);
+              }
+            }
+          }
+        }
+
+        // Layer 2 & 3: Optional IGDB v4 lookup, then Steam Store search fallback
+        if (remainingToMatch.length > 0 && !this.cancelRequested) {
           this.updatePhase(
             'matching_games',
             'Matching games on Steam Store',
-            matchedCount,
-            gamesToMatch.length,
-            game.title,
+            0,
+            remainingToMatch.length,
+            remainingToMatch[0].title,
             onProgress,
           );
+
+          for (const game of remainingToMatch) {
+            if (this.cancelRequested) break;
+            this.progress.currentItem = game.title;
+            try {
+              let resolvedByIgdb = false;
+              if (this.igdb?.isConfigured()) {
+                const igdbHit = await this.igdb.matchGame({
+                  provider: game.provider,
+                  externalId: game.external_id,
+                  title: game.title,
+                });
+                if (igdbHit) {
+                  this.db.saveMatch({
+                    gameId: game.id,
+                    steamAppId: igdbHit.steamAppId,
+                    steamName: igdbHit.steamName,
+                    confidence: igdbHit.confidence,
+                    status: 'auto_matched',
+                  });
+                  summary.newlyMatched += 1;
+                  this.progress.stats.newlyMatched = summary.newlyMatched;
+                  this.progress.stats.autoMatched += 1;
+                  resolvedByIgdb = true;
+                }
+              }
+
+              if (!resolvedByIgdb) {
+                const outcome = await this.matcher.match(game.title, settings.autoSyncConfidence);
+                this.db.saveMatch({
+                  gameId: game.id,
+                  steamAppId: outcome.bestMatch?.appId ?? null,
+                  steamName: outcome.bestMatch?.name ?? null,
+                  steamImageUrl: outcome.bestMatch?.imageUrl ?? null,
+                  confidence: outcome.confidence,
+                  status: outcome.status,
+                  candidates: outcome.candidates,
+                });
+                summary.newlyMatched += 1;
+                this.progress.stats.newlyMatched = summary.newlyMatched;
+                if (outcome.status === 'auto_matched') {
+                  this.progress.stats.autoMatched += 1;
+                } else if (outcome.status === 'pending_review') {
+                  this.progress.stats.pendingReview += 1;
+                } else {
+                  this.progress.stats.unmatched += 1;
+                }
+              }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              summary.errors.push(`Match failed for "${game.title}": ${message}`);
+              logger.warn(`Match failed for "${game.title}": ${message}`);
+            }
+            matchedCount += 1;
+            this.updatePhase(
+              'matching_games',
+              'Matching games on Steam Store',
+              matchedCount,
+              remainingToMatch.length,
+              game.title,
+              onProgress,
+            );
+          }
         }
       }
 
@@ -637,32 +761,116 @@ export class SyncEngine {
     return { appId, removed: res.removed, wishlistCount: res.wishlistCount };
   }
 
-  async removeAllWishlistOverlaps(): Promise<{
+  isWishlistRemovalRunning(): boolean {
+    return this.wishlistRunning;
+  }
+
+  requestCancelWishlistRemoval(): boolean {
+    if (!this.wishlistRunning) return false;
+    this.wishlistCancelRequested = true;
+    this.wishlistProgress.cancelRequested = true;
+    return true;
+  }
+
+  getWishlistRemovalProgress(): WishlistRemovalProgress {
+    const elapsedMs =
+      this.wishlistRunning && this.wishlistStartedMs > 0
+        ? Date.now() - this.wishlistStartedMs
+        : 0;
+    let etaSeconds: number | null = null;
+    if (
+      this.wishlistRunning &&
+      this.wishlistProgress.completed > 0 &&
+      this.wishlistProgress.total > this.wishlistProgress.completed &&
+      this.wishlistStartedMs > 0
+    ) {
+      const avgMs = elapsedMs / this.wishlistProgress.completed;
+      const remaining = this.wishlistProgress.total - this.wishlistProgress.completed;
+      etaSeconds = Math.max(0, Math.round((avgMs * remaining) / 1000));
+    }
+    const percent =
+      this.wishlistProgress.total > 0
+        ? Math.min(
+            100,
+            Math.round((this.wishlistProgress.completed / this.wishlistProgress.total) * 100),
+          )
+        : 0;
+    return {
+      ...this.wishlistProgress,
+      percent,
+      elapsedMs,
+      etaSeconds,
+      cancelRequested: this.wishlistCancelRequested,
+    };
+  }
+
+  async removeAllWishlistOverlaps(
+    onProgress?: (progress: WishlistRemovalProgress) => void,
+  ): Promise<{
     removed: number[];
     failed: { appId: number; error: string }[];
+    cancelled: boolean;
   }> {
+    if (this.wishlistRunning) {
+      throw new Error('Wishlist removal is already in progress.');
+    }
+
     const overlaps = this.db.getWishlistOverlaps();
     const removed: number[] = [];
     const failed: { appId: number; error: string }[] = [];
-    if (overlaps.length === 0) return { removed, failed };
+    if (overlaps.length === 0) return { removed, failed, cancelled: false };
 
-    const session = await this.steam.getStoreSession();
-    for (let i = 0; i < overlaps.length; i += 1) {
-      const item = overlaps[i];
-      if (i > 0 && this.steamPostDelayMs > 0) {
-        await sleep(Math.min(this.steamPostDelayMs, 400));
+    this.wishlistRunning = true;
+    this.wishlistCancelRequested = false;
+    this.wishlistStartedMs = Date.now();
+    this.wishlistProgress = {
+      running: true,
+      completed: 0,
+      total: overlaps.length,
+      percent: 0,
+      currentItem: overlaps[0].steamName,
+      removed: 0,
+      failed: 0,
+      elapsedMs: 0,
+      etaSeconds: null,
+      cancelRequested: false,
+      lastError: null,
+    };
+    onProgress?.(this.getWishlistRemovalProgress());
+
+    try {
+      const session = await this.steam.getStoreSession();
+      for (let i = 0; i < overlaps.length; i += 1) {
+        if (this.wishlistCancelRequested) break;
+        const item = overlaps[i];
+        this.wishlistProgress.currentItem = item.steamName;
+
+        if (i > 0 && this.steamPostDelayMs > 0) {
+          await sleep(Math.min(this.steamPostDelayMs, 400));
+        }
+
+        try {
+          await this.steam.removeFromWishlist(session, item.steamAppId);
+          this.db.removeWishlistOverlap(item.steamAppId);
+          removed.push(item.steamAppId);
+          this.wishlistProgress.removed = removed.length;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          failed.push({ appId: item.steamAppId, error: message });
+          this.wishlistProgress.failed = failed.length;
+          this.wishlistProgress.lastError = message;
+          if (err instanceof AuthExpiredError) break;
+        }
+
+        this.wishlistProgress.completed = i + 1;
+        onProgress?.(this.getWishlistRemovalProgress());
       }
-      try {
-        await this.steam.removeFromWishlist(session, item.steamAppId);
-        this.db.removeWishlistOverlap(item.steamAppId);
-        removed.push(item.steamAppId);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        failed.push({ appId: item.steamAppId, error: message });
-        if (err instanceof AuthExpiredError) break;
-      }
+      return { removed, failed, cancelled: this.wishlistCancelRequested };
+    } finally {
+      this.wishlistRunning = false;
+      this.wishlistCancelRequested = false;
+      this.wishlistStartedMs = 0;
+      this.wishlistProgress = idleWishlistProgress();
     }
-
-    return { removed, failed };
   }
 }

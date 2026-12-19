@@ -5,24 +5,34 @@ const EDITION_PATTERNS: RegExp[] = [
   /\s*[-:–—]?\s*\(?\bdefinitive(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bultimate(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\benhanced(?: edition)?\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\bextended(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bdirector'?s cut\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\bthe final cut\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\bfinal cut\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bremastered(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bhd(?: remaster| edition)?\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\bsteam special(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bspecial(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bdigital deluxe(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bdeluxe(?: edition)?\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\blegacy(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bgold(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bstandard(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bcollector'?s(?: edition)?\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\b\d+(?:st|nd|rd|th)\s+anniversary(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\banniversary(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\broyal(?: edition)?\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\breloaded\b\)?\s*$/i,
+  /\s*[-:–—]?\s*\(?\bunlimited match\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bpc(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bfull(?: game| edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bclassic(?: edition)?\b\)?\s*$/i,
   /\s*[-:–—]?\s*\(?\bexpanded(?: edition)?\b\)?\s*$/i,
+  /\s+\bvr\b\s*$/i,
 ];
 
 const ROMAN_MAP: Record<string, string> = {
+  i: '1',
   ii: '2',
   iii: '3',
   iv: '4',
@@ -35,6 +45,16 @@ const ROMAN_MAP: Record<string, string> = {
   xi: '11',
   xii: '12',
 };
+
+const NON_GAME_TITLE_PATTERNS: RegExp[] = [
+  /\b(?:digital\s+)?goodie(?:s)?\s*(?:pack|collection|content)?\b/i,
+  /\b(?:mod\s*kit|dev\s*kit|sdk|dedicated\s*server)\b/i,
+  /\bpublic\s*test(?:ing)?\b/i,
+  /\b(?:in-?game\s+)?editor\b/i,
+  /\((?:beta|alpha|pts|test|demo)\)\s*$/i,
+  /\b(?:original\s+)?soundtrack\b|\bost\b$/i,
+  /\b(?:digital\s+)?art\s*book\b/i,
+];
 
 const NON_GAME_TOKENS = [
   'soundtrack',
@@ -50,8 +70,22 @@ const NON_GAME_TOKENS = [
   'dlc',
 ];
 
+export function isNonGameTitle(title: string): boolean {
+  const clean = title.replace(/[™®©]/g, '').trim();
+  return NON_GAME_TITLE_PATTERNS.some((pattern) => pattern.test(clean));
+}
+
+export function sanitizeSteamSearchQuery(title: string): string {
+  return title
+    .replace(/[™®©]/g, '')
+    .replace(/["“”]/g, '')
+    .replace(/[-:–—/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function normalizeTitle(raw: string): string {
-  let s = raw
+  const s = raw
     .replace(/[™®©]/g, '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -95,6 +129,40 @@ export function stripEditionSuffix(raw: string): string {
   return current.replace(/[-:–—\s]+$/g, '').trim();
 }
 
+function stripTrailingYear(raw: string): string {
+  return raw.replace(/\s*\((?:19|20)\d{2}\)\s*$/g, '').trim();
+}
+
+function isSequelInt(token: string): boolean {
+  if (!/^\d{1,2}$/.test(token)) return false;
+  const n = Number.parseInt(token, 10);
+  return n >= 1 && n <= 20;
+}
+
+export function extractSequelNumber(rawOrNormalized: string): string | null {
+  const cleaned = stripTrailingYear(stripEditionSuffix(rawOrNormalized));
+
+  // First check number right before a colon/dash subtitle (e.g. "Blood Omen 2: Legacy of Kain")
+  const head = cleaned.split(/[:–—-]/)[0]?.trim();
+  if (head && head !== cleaned) {
+    const headNorm = normalizeTitle(head);
+    const headTokens = headNorm.split(' ').filter(Boolean);
+    const lastHead = headTokens[headTokens.length - 1];
+    if (headTokens.length > 1 && lastHead && isSequelInt(lastHead)) {
+      return lastHead;
+    }
+  }
+
+  const norm = normalizeTitle(cleaned);
+  const tokens = norm.split(' ').filter(Boolean);
+  if (tokens.length < 2) return null;
+  const last = tokens[tokens.length - 1];
+  if (last && isSequelInt(last)) {
+    return last;
+  }
+  return null;
+}
+
 function levenshtein(a: string, b: string): number {
   if (a === b) return 0;
   if (a.length === 0) return b.length;
@@ -136,21 +204,26 @@ export function computeTitleSimilarity(queryTitle: string, candidateTitle: strin
     candidateTitle.toLowerCase(),
   );
 
+  // Sequel guard: prevent "The Outer Worlds" matching "The Outer Worlds 2",
+  // "Fallout" matching "Fallout 4", "Blood Omen" matching "Blood Omen 2", etc.
+  const qSeq = extractSequelNumber(queryTitle);
+  const cSeq = extractSequelNumber(candidateTitle);
+  const sequelMismatch = qSeq !== cSeq;
+
   if (normQuery === normCandidate) {
     return nonGamePenalty ? 0.45 : 1.0;
   }
 
   const baseQuery = normalizeTitle(stripEditionSuffix(queryTitle));
   const baseCandidate = normalizeTitle(stripEditionSuffix(candidateTitle));
-  if (baseQuery && baseCandidate && baseQuery === baseCandidate) {
+  if (baseQuery && baseCandidate && baseQuery === baseCandidate && !sequelMismatch) {
     return nonGamePenalty ? 0.4 : 0.94;
   }
 
   // Handle disambiguating release years like "Prey" vs "Prey (2017)" -> hold in pending_review
-  const yearStrip = (v: string) => v.replace(/\s*\((?:19|20)\d{2}\)\s*$/g, '').trim();
-  const yQuery = normalizeTitle(yearStrip(stripEditionSuffix(queryTitle)));
-  const yCandidate = normalizeTitle(yearStrip(stripEditionSuffix(candidateTitle)));
-  if (yQuery && yCandidate && yQuery === yCandidate) {
+  const yQuery = normalizeTitle(stripTrailingYear(stripEditionSuffix(queryTitle)));
+  const yCandidate = normalizeTitle(stripTrailingYear(stripEditionSuffix(candidateTitle)));
+  if (yQuery && yCandidate && yQuery === yCandidate && !sequelMismatch) {
     return nonGamePenalty ? 0.4 : 0.82;
   }
 
@@ -173,6 +246,9 @@ export function computeTitleSimilarity(queryTitle: string, candidateTitle: strin
 
   let score = Math.min(0.91, Math.max(dice * 0.55 + editSim * 0.45, baseSim * 0.9));
 
+  if (sequelMismatch) {
+    score = Math.min(score, 0.55);
+  }
   if (nonGamePenalty) {
     score = Math.min(score, 0.45);
   }

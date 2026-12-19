@@ -44,9 +44,10 @@ export default function App() {
   const [cancelling, setCancelling] = useState(false);
   const [removingWishlistId, setRemovingWishlistId] = useState<number | null>(null);
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
-  const [removingAllWishlist, setRemovingAllWishlist] = useState(false);
+  const [cancellingWishlist, setCancellingWishlist] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; msg: string } | null>(null);
   const wasRunningRef = useRef(false);
+  const wasWishlistRunningRef = useRef(false);
 
   const notify = useCallback((kind: 'success' | 'error', msg: string) => {
     setToast({ kind, msg });
@@ -95,6 +96,15 @@ export default function App() {
           notify('error', `Sync failed: ${last.error_message}`);
         }
       }
+      const nowWishlistRunning = Boolean(statusData.wishlistRemovalProgress?.running);
+      if (!nowWishlistRunning) {
+        setCancellingWishlist(false);
+      }
+      if (wasWishlistRunningRef.current && !nowWishlistRunning) {
+        notify('success', 'Finished removing Steam Wishlist overlaps.');
+      }
+      wasWishlistRunningRef.current = nowWishlistRunning;
+
       wasRunningRef.current = nowRunning;
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to reach API');
@@ -105,22 +115,22 @@ export default function App() {
     refresh();
   }, [refresh]);
 
-  // Poll every 1s while a sync is actively running
+  // Poll every 1s while a sync OR bulk wishlist removal is actively running
   useEffect(() => {
-    if (!status?.syncRunning) return;
+    if (!status?.syncRunning && !status?.wishlistRemovalProgress?.running) return;
     const interval = setInterval(() => {
       refresh();
     }, 1000);
     return () => clearInterval(interval);
-  }, [status?.syncRunning, refresh]);
+  }, [status?.syncRunning, status?.wishlistRemovalProgress?.running, refresh]);
 
-  const triggerSync = async (dryRun: boolean) => {
+  const triggerSync = async (dryRun: boolean, rematch = false) => {
     setStarting(true);
     setCancelling(false);
     try {
       await apiRequest<{ started: boolean; progress: SyncProgress }>('/api/sync', {
         method: 'POST',
-        body: JSON.stringify({ dryRun, source }),
+        body: JSON.stringify({ dryRun, rematch, source }),
       });
       wasRunningRef.current = true;
       await refresh();
@@ -170,32 +180,32 @@ export default function App() {
   };
 
   const removeAllWishlist = async () => {
-    setRemovingAllWishlist(true);
+    setConfirmRemoveAll(false);
+    setCancellingWishlist(false);
     try {
-      const res = await apiRequest<{
-        removed: number[];
-        failed: { appId: number; error: string }[];
-      }>('/api/wishlist/remove-all', { method: 'POST' });
-      setConfirmRemoveAll(false);
+      await apiRequest<{ started: boolean }>('/api/wishlist/remove-all', { method: 'POST' });
+      wasWishlistRunningRef.current = true;
       await refresh();
-      if (res.failed.length > 0) {
-        notify(
-          'error',
-          `Removed ${res.removed.length} item(s), ${res.failed.length} failed: ${res.failed[0].error}`,
-        );
-      } else {
-        notify('success', `Removed all ${res.removed.length} overlap game(s) from your Steam Wishlist.`);
-      }
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to remove overlaps from wishlist');
-    } finally {
-      setRemovingAllWishlist(false);
+      notify('error', err instanceof Error ? err.message : 'Failed to start wishlist cleanup');
+    }
+  };
+
+  const cancelWishlistRemoval = async () => {
+    setCancellingWishlist(true);
+    try {
+      await apiRequest('/api/wishlist/cancel', { method: 'POST' });
+    } catch (err) {
+      setCancellingWishlist(false);
+      notify('error', err instanceof Error ? err.message : 'Failed to cancel wishlist removal');
     }
   };
 
   const pendingCount = status?.counts.pending_review ?? 0;
   const progress = status?.progress;
+  const wishlistProgress = status?.wishlistRemovalProgress;
   const isRunning = Boolean(status?.syncRunning);
+  const isWishlistRunning = Boolean(wishlistProgress?.running);
 
   const navItems: { id: TabId; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
@@ -300,33 +310,38 @@ export default function App() {
             </div>
 
             {/* Wishlist Overlaps Alert */}
-            {(status?.wishlistOverlaps.length ?? 0) > 0 && (
-              <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-5">
+            {((status?.wishlistOverlaps.length ?? 0) > 0 || isWishlistRunning) && (
+              <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 text-amber-300">
                     <AlertTriangle className="h-5 w-5" />
                     <h2 className="font-semibold">
-                      Steam Wishlist Overlaps ({status!.wishlistOverlaps.length}) — You Already Own These!
+                      Steam Wishlist Overlaps ({status?.wishlistOverlaps.length ?? 0}) — You Already Own These!
                     </h2>
                   </div>
                   <div className="flex items-center gap-2">
-                    {confirmRemoveAll ? (
+                    {isWishlistRunning ? (
+                      <button
+                        onClick={cancelWishlistRemoval}
+                        disabled={cancellingWishlist || wishlistProgress?.cancelRequested}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                        {cancellingWishlist || wishlistProgress?.cancelRequested
+                          ? 'Cancelling...'
+                          : 'Cancel'}
+                      </button>
+                    ) : confirmRemoveAll ? (
                       <>
                         <button
                           onClick={removeAllWishlist}
-                          disabled={removingAllWishlist}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
                         >
-                          {removingAllWishlist ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" />
-                          )}
-                          Confirm Remove All ({status!.wishlistOverlaps.length})
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Confirm Remove All ({status?.wishlistOverlaps.length ?? 0})
                         </button>
                         <button
                           onClick={() => setConfirmRemoveAll(false)}
-                          disabled={removingAllWishlist}
                           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
                         >
                           Cancel
@@ -344,41 +359,77 @@ export default function App() {
                     )}
                   </div>
                 </div>
-                <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {status!.wishlistOverlaps.map((w) => {
-                    const isRemoving = removingWishlistId === w.steamAppId;
-                    return (
+
+                {isWishlistRunning && wishlistProgress && (
+                  <div className="space-y-2 rounded-lg border border-amber-500/30 bg-slate-950/60 p-3">
+                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
                       <div
-                        key={w.steamAppId}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-slate-950/60 px-3 py-2 text-sm hover:border-amber-400/50"
-                      >
-                        <a
-                          href={`https://store.steampowered.com/app/${w.steamAppId}/`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex min-w-0 flex-1 items-center justify-between gap-2"
-                        >
-                          <span className="truncate font-medium text-white">{w.steamName}</span>
-                          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-amber-300">
-                            {w.provider.toUpperCase()} <ExternalLink className="h-3 w-3" />
+                        className="h-full rounded-full bg-amber-400 transition-all duration-300"
+                        style={{ width: `${Math.max(wishlistProgress.percent, 3)}%` }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+                      <div className="truncate">
+                        <span className="font-mono font-semibold text-amber-300">
+                          {wishlistProgress.percent}% ({wishlistProgress.completed} / {wishlistProgress.total})
+                        </span>
+                        {wishlistProgress.currentItem && (
+                          <span className="ml-2 text-slate-400">
+                            — Removing: <span className="text-slate-200">{wishlistProgress.currentItem}</span>
                           </span>
-                        </a>
-                        <button
-                          onClick={() => removeFromWishlist(w.steamAppId, w.steamName)}
-                          disabled={isRemoving || removingAllWishlist}
-                          title="Remove from Steam Wishlist"
-                          className="shrink-0 rounded-md border border-slate-700/80 p-1.5 text-slate-400 hover:border-rose-500/50 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
-                        >
-                          {isRemoving ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" />
-                          )}
-                        </button>
+                        )}
                       </div>
-                    );
-                  })}
-                </div>
+                      <div className="flex items-center gap-3 font-mono text-slate-400">
+                        <span>Removed: <strong className="text-emerald-300">{wishlistProgress.removed}</strong></span>
+                        {wishlistProgress.failed > 0 && (
+                          <span>Failed: <strong className="text-rose-300">{wishlistProgress.failed}</strong></span>
+                        )}
+                        <span>Elapsed: {formatDuration(wishlistProgress.elapsedMs / 1000)}</span>
+                        {wishlistProgress.etaSeconds !== null && (
+                          <span className="text-amber-300">~{formatDuration(wishlistProgress.etaSeconds)} left</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {(status?.wishlistOverlaps.length ?? 0) > 0 && (
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {status!.wishlistOverlaps.map((w) => {
+                      const isRemoving = removingWishlistId === w.steamAppId;
+                      return (
+                        <div
+                          key={w.steamAppId}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-slate-950/60 px-3 py-2 text-sm hover:border-amber-400/50"
+                        >
+                          <a
+                            href={`https://store.steampowered.com/app/${w.steamAppId}/`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="flex min-w-0 flex-1 items-center justify-between gap-2"
+                          >
+                            <span className="truncate font-medium text-white">{w.steamName}</span>
+                            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-amber-300">
+                              {w.provider.toUpperCase()} <ExternalLink className="h-3 w-3" />
+                            </span>
+                          </a>
+                          <button
+                            onClick={() => removeFromWishlist(w.steamAppId, w.steamName)}
+                            disabled={isRemoving || isWishlistRunning}
+                            title="Remove from Steam Wishlist"
+                            className="shrink-0 rounded-md border border-slate-700/80 p-1.5 text-slate-400 hover:border-rose-500/50 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
+                          >
+                            {isRemoving ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
             )}
 
@@ -422,6 +473,14 @@ export default function App() {
                   <option value="gog">GOG Only</option>
                   <option value="epic">Epic Only</option>
                 </select>
+                <button
+                  onClick={() => triggerSync(true, true)}
+                  disabled={isRunning || starting}
+                  title="Re-run Wikidata, optional IGDB, and improved Steam matching on pending & unmatched games"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-sm font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
+                >
+                  <RefreshCw className="h-4 w-4" /> Re-match
+                </button>
                 <button
                   onClick={() => triggerSync(true)}
                   disabled={isRunning || starting}

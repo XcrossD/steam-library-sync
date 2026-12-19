@@ -3,7 +3,9 @@ import { loadEnvConfig, type EnvConfig } from './config.js';
 import { SecretCipher } from './crypto.js';
 import { AppDatabase } from './db/database.js';
 import { setLogLevel } from './logger.js';
+import { IgdbClient } from './matcher/igdb.js';
 import { SteamMatcher } from './matcher/steamMatcher.js';
+import { WikidataMatcher } from './matcher/wikidata.js';
 import { WebhookNotifier } from './notifications/webhook.js';
 import { EpicProvider } from './providers/epic.js';
 import { GogProvider } from './providers/gog.js';
@@ -18,6 +20,8 @@ export interface AppContext {
   registry: ProviderRegistry;
   steam: SteamClient;
   matcher: SteamMatcher;
+  wikidata: WikidataMatcher;
+  igdb: IgdbClient;
   notifier: WebhookNotifier;
   engine: SyncEngine;
   scheduler: SyncScheduler;
@@ -55,6 +59,8 @@ export function createAppContext(): AppContext {
 
   const steam = new SteamClient(db);
   const matcher = new SteamMatcher();
+  const wikidata = new WikidataMatcher();
+  const igdb = new IgdbClient(db);
 
   const notifier = new WebhookNotifier(() => {
     const s = db.getSettings();
@@ -66,7 +72,7 @@ export function createAppContext(): AppContext {
     };
   });
 
-  const engine = new SyncEngine(db, registry, steam, matcher, notifier);
+  const engine = new SyncEngine(db, registry, steam, matcher, notifier, 600, wikidata, igdb);
 
   const scheduler = new SyncScheduler(async () => {
     await engine.runSync({ trigger: 'cron' });
@@ -78,6 +84,8 @@ export function createAppContext(): AppContext {
     registry,
     steam,
     matcher,
+    wikidata,
+    igdb,
     notifier,
     engine,
     scheduler,
