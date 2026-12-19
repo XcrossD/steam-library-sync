@@ -1,0 +1,25 @@
+services:
+  steam-library-sync:
+    build: .
+    container_name: steam-library-sync
+    restart: unless-stopped
+    # Bound to localhost by default — use SSH tunnel or Tailscale to access remotely,
+    # or set WEB_PASSWORD if exposing on your LAN.
+    ports:
+      - "127.0.0.1:3847:3847"
+    volumes:
+      - ./data:/data
+    environment:
+      - DATA_DIR=/data
+      - HOST=0.0.0.0
+      - PORT=3847
+      # Optional HTTP Basic Auth password for the Web Dashboard
+      # - WEB_PASSWORD=change-me
+      # Optional: enable built-in cron scheduler via env (can also configure in Web UI)
+      # - CRON_SCHEDULE=0 3 * * *
+      # Optional webhook alerts (Discord, ntfy, or generic JSON)
+      # - WEBHOOK_URL=https://ntfy.sh/your-secret-topic
+      # - WEBHOOK_TYPE=auto
+      # - WEBHOOK_AUTH_HEADER=
+      # Optional explicit encryption key (auto-generated at /data/.key if omitted)
+      # - ENCRYPTION_KEY=

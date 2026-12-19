@@ -1,0 +1,43 @@
+{
+  "name": "steam-library-sync",
+  "version": "0.1.0",
+  "description": "Sync owned GOG and Epic Games libraries to Steam ('Played on another platform') with CLI, Web UI, cron scheduling, and webhook alerts.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "gamesync": "./dist/cli/index.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev": "concurrently -k \"npm:dev:backend\" \"npm:dev:web\"",
+    "dev:backend": "tsx watch src/cli/index.ts serve",
+    "dev:web": "npm --prefix web run dev",
+    "build:backend": "tsc -p tsconfig.json",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:backend && npm run build:web",
+    "start": "node dist/cli/index.js serve",
+    "sync": "node dist/cli/index.js sync",
+    "cli": "node dist/cli/index.js",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "commander": "^14.0.0",
+    "express": "^5.1.0",
+    "node-cron": "^4.1.0",
+    "qrcode": "^1.5.4",
+    "steam-session": "^1.9.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

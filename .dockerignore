@@ -1,0 +1,10 @@
+node_modules
+web/node_modules
+dist
+data
+.env
+*.db
+*.db-*
+*.key
+.git
+tests

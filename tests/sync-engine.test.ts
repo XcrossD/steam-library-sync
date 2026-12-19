@@ -1,0 +1,201 @@
+import crypto from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import { SecretCipher } from '../src/core/crypto.js';
+import { AppDatabase } from '../src/core/db/database.js';
+import type { SteamMatcher } from '../src/core/matcher/steamMatcher.js';
+import type { WebhookNotifier } from '../src/core/notifications/webhook.js';
+import { ProviderRegistry } from '../src/core/providers/registry.js';
+import { AuthExpiredError, type LibraryProvider, type OwnedGame } from '../src/core/providers/types.js';
+import { SyncEngine, type SteamSyncPort } from '../src/core/sync/engine.js';
+
+function createFakeProvider(
+  id: string,
+  games: OwnedGame[] | Error,
+): LibraryProvider {
+  return {
+    id,
+    displayName: id.toUpperCase(),
+    getAuthInstructions: () => ({
+      provider: id,
+      displayName: id.toUpperCase(),
+      authUrl: 'https://example.com',
+      steps: [],
+      fields: [],
+    }),
+    completeAuth: async () => ({}),
+    getStatus: () => ({
+      provider: id,
+      displayName: id.toUpperCase(),
+      connected: true,
+      accountLabel: `${id}-user`,
+      expiresAt: null,
+      updatedAt: null,
+    }),
+    disconnect: () => {},
+    fetchOwnedGames: async () => {
+      if (games instanceof Error) throw games;
+      return games;
+    },
+  };
+}
+
+function setupHarness(options: {
+  gogGames: OwnedGame[] | Error;
+  epicGames: OwnedGame[] | Error;
+  ownedApps?: number[];
+  ignoredApps?: [number, number][];
+  wishlist?: number[];
+  matches: Record<string, { appId: number; name: string; confidence: number } | null>;
+}) {
+  const cipher = new SecretCipher(crypto.randomBytes(32));
+  const db = new AppDatabase(':memory:', cipher);
+  const registry = new ProviderRegistry();
+  registry.register(createFakeProvider('gog', options.gogGames));
+  registry.register(createFakeProvider('epic', options.epicGames));
+
+  const markedAppIds: number[] = [];
+  const undoneAppIds: number[] = [];
+
+  const steam: SteamSyncPort = {
+    getStatus: () => ({ connected: true }),
+    getStoreSession: async () => ({
+      sessionId: 'sess123',
+      steamLoginSecure: 'sec123',
+      cookieHeader: 'sessionid=sess123; steamLoginSecure=sec123',
+    }),
+    fetchUserData: async () => ({
+      ownedApps: new Set(options.ownedApps ?? []),
+      ignoredApps: new Map(options.ignoredApps ?? []),
+      wishlist: new Set(options.wishlist ?? []),
+      ownedPackagesCount: 10,
+    }),
+    markPlayedOnAnotherPlatform: async (_s, appId) => {
+      markedAppIds.push(appId);
+    },
+    undoIgnore: async (_s, appId) => {
+      undoneAppIds.push(appId);
+    },
+  };
+
+  const matcher = {
+    match: vi.fn(async (title: string) => {
+      const m = options.matches[title];
+      if (!m) {
+        return { bestMatch: null, confidence: 0, status: 'unmatched' as const, candidates: [] };
+      }
+      if (m.confidence >= 0.92) {
+        return {
+          bestMatch: { appId: m.appId, name: m.name, confidence: m.confidence },
+          confidence: m.confidence,
+          status: 'auto_matched' as const,
+          candidates: [{ appId: m.appId, name: m.name, confidence: m.confidence }],
+        };
+      }
+      return {
+        bestMatch: { appId: m.appId, name: m.name, confidence: m.confidence },
+        confidence: m.confidence,
+        status: 'pending_review' as const,
+        candidates: [{ appId: m.appId, name: m.name, confidence: m.confidence }],
+      };
+    }),
+  } as unknown as SteamMatcher;
+
+  const notifier = {
+    sendSyncSummary: vi.fn(async () => {}),
+    sendAuthExpiredAlert: vi.fn(async () => {}),
+    sendTestNotification: vi.fn(async () => ({ ok: true })),
+  } as unknown as WebhookNotifier;
+
+  const engine = new SyncEngine(db, registry, steam, matcher, notifier, 0);
+  return { db, engine, markedAppIds, undoneAppIds, notifier };
+}
+
+describe('SyncEngine', () => {
+  it('auto-syncs high confidence, queues medium confidence, skips owned/ignored, and detects wishlist overlaps', async () => {
+    const h = setupHarness({
+      gogGames: [
+        { provider: 'gog', externalId: '1', title: 'Hades' },
+        { provider: 'gog', externalId: '2', title: 'Celeste' },
+        { provider: 'gog', externalId: '3', title: 'Control' },
+      ],
+      epicGames: [
+        { provider: 'epic', externalId: '4', title: 'Disco Elysium' },
+        { provider: 'epic', externalId: '5', title: 'Prey' },
+      ],
+      ownedApps: [504230], // Celeste already owned on Steam
+      ignoredApps: [[870780, 2]], // Control already ignored
+      wishlist: [1145360], // Hades is on Steam Wishlist!
+      matches: {
+        Hades: { appId: 1145360, name: 'Hades', confidence: 1.0 },
+        Celeste: { appId: 504230, name: 'Celeste', confidence: 1.0 },
+        Control: { appId: 870780, name: 'Control', confidence: 1.0 },
+        'Disco Elysium': { appId: 632470, name: 'Disco Elysium - The Final Cut', confidence: 0.94 },
+        Prey: { appId: 480490, name: 'Prey (2017)', confidence: 0.78 },
+      },
+    });
+
+    try {
+      const summary = await h.engine.runSync({ dryRun: false });
+
+      expect(summary.gamesFetched).toBe(5);
+      expect(summary.newlySynced).toBe(2); // Hades + Disco Elysium
+      expect(summary.ownedOnSteam).toBe(1); // Celeste
+      expect(summary.alreadyIgnored).toBe(1); // Control
+      expect(summary.pendingReview).toBe(1); // Prey
+      expect(h.markedAppIds.sort()).toEqual([1145360, 632470].sort());
+      expect(summary.wishlistOverlaps).toHaveLength(1);
+      expect(summary.wishlistOverlaps[0].steamAppId).toBe(1145360);
+
+      // Test Undo
+      const hades = h.db.listGames({ search: 'Hades' })[0];
+      const undone = await h.engine.undoByGameId(hades.id);
+      expect(undone.status).toBe('undone');
+      expect(h.undoneAppIds).toEqual([1145360]);
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it('respects dryRun without modifying Steam', async () => {
+    const h = setupHarness({
+      gogGames: [{ provider: 'gog', externalId: '1', title: 'Hades' }],
+      epicGames: [],
+      matches: {
+        Hades: { appId: 1145360, name: 'Hades', confidence: 1.0 },
+      },
+    });
+
+    try {
+      const summary = await h.engine.runSync({ dryRun: true });
+      expect(summary.dryRun).toBe(true);
+      expect(summary.wouldSync).toBe(1);
+      expect(summary.newlySynced).toBe(0);
+      expect(h.markedAppIds).toHaveLength(0);
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it('alerts on expired token for one provider while still syncing the other', async () => {
+    const h = setupHarness({
+      gogGames: new AuthExpiredError('gog', 'GOG refresh token expired'),
+      epicGames: [{ provider: 'epic', externalId: '1', title: 'Hades' }],
+      matches: {
+        Hades: { appId: 1145360, name: 'Hades', confidence: 1.0 },
+      },
+    });
+
+    try {
+      const summary = await h.engine.runSync({ dryRun: false });
+      expect(summary.authErrors).toHaveLength(1);
+      expect(summary.authErrors[0].provider).toBe('gog');
+      expect(summary.newlySynced).toBe(1);
+      expect(h.notifier.sendAuthExpiredAlert).toHaveBeenCalledWith(
+        'gog',
+        'GOG refresh token expired',
+      );
+    } finally {
+      h.db.close();
+    }
+  });
+});

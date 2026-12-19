@@ -1,0 +1,14 @@
+@import "tailwindcss";
+
+@theme {
+  --color-steam-bg: #0f1722;
+  --color-steam-card: #16202e;
+  --color-steam-accent: #66c0f4;
+  --color-steam-blue: #1a9fff;
+}
+
+body {
+  background-color: #0b1119;
+  color: #e6edf5;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
