@@ -74,4 +74,72 @@ describe('EpicProvider', () => {
       db.close();
     }
   });
+
+  it('reports granular catalog batch progress with concurrent lookups', async () => {
+    const namespaces = Array.from({ length: 7 }, (_, i) => `ns${i}`);
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const s = String(url);
+      if (s.includes('library-service')) {
+        return new Response(
+          JSON.stringify({
+            records: namespaces.map((ns, i) => ({
+              namespace: ns,
+              catalogItemId: `item${i}`,
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const match = /namespace\/(ns\d+)\//.exec(s);
+      const ns = match?.[1] ?? 'ns0';
+      const idx = ns.replace('ns', '');
+      return new Response(
+        JSON.stringify({
+          [`item${idx}`]: {
+            id: `item${idx}`,
+            namespace: ns,
+            title: `Epic Game ${idx}`,
+            categories: [{ path: 'games' }],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const db = createDb();
+    try {
+      db.saveCredential(
+        'epic',
+        {
+          accessToken: 'valid-token',
+          refreshToken: 'refresh-token',
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          accountId: 'acc123',
+        },
+        'TestUser',
+      );
+      const provider = new EpicProvider(db);
+      const events: { stage: string; completed: number; total: number }[] = [];
+      const games = await provider.fetchOwnedGames((p) => {
+        events.push({ stage: p.stage, completed: p.completed, total: p.total });
+      });
+
+      expect(games).toHaveLength(7);
+      expect(events.some((e) => e.stage === 'Scanning Epic Games library')).toBe(true);
+      const catalogEvents = events.filter((e) => e.stage === 'Loading Epic Games catalog');
+      expect(catalogEvents[0]).toEqual({
+        stage: 'Loading Epic Games catalog',
+        completed: 0,
+        total: 7,
+      });
+      expect(catalogEvents[catalogEvents.length - 1]).toEqual({
+        stage: 'Loading Epic Games catalog',
+        completed: 7,
+        total: 7,
+      });
+    } finally {
+      db.close();
+    }
+  });
 });

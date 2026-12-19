@@ -58,6 +58,10 @@ export interface SteamSyncPort {
   fetchUserData(storeSession: SteamStoreSession): Promise<SteamUserData>;
   markPlayedOnAnotherPlatform(storeSession: SteamStoreSession, appId: number): Promise<void>;
   undoIgnore(storeSession: SteamStoreSession, appId: number): Promise<void>;
+  removeFromWishlist(
+    storeSession: SteamStoreSession,
+    appId: number,
+  ): Promise<{ removed: boolean; wishlistCount?: number }>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -129,7 +133,9 @@ export class SyncEngine {
     let etaSeconds: number | null = null;
     if (
       this.running &&
-      (this.progress.phase === 'matching_games' || this.progress.phase === 'syncing_steam') &&
+      (this.progress.phase === 'fetching_libraries' ||
+        this.progress.phase === 'matching_games' ||
+        this.progress.phase === 'syncing_steam') &&
       this.progress.completed > 0 &&
       this.progress.total > this.progress.completed &&
       this.phaseStartedMs > 0
@@ -265,17 +271,37 @@ export class SyncEngine {
       let providerIndex = 0;
       for (const provider of providers) {
         if (this.cancelRequested) break;
+        const baseFetched = summary.gamesFetched;
+        let lastStage = '';
+        let prevTotal = 0;
+
+        this.phaseStartedMs = Date.now();
         this.updatePhase(
           'fetching_libraries',
           `Fetching library from ${provider.displayName}...`,
-          providerIndex,
-          providers.length,
+          0,
+          0,
           provider.displayName,
           onProgress,
         );
         summary.providersChecked.push(provider.id);
         try {
-          const games = await provider.fetchOwnedGames();
+          const games = await provider.fetchOwnedGames((p) => {
+            if (p.stage !== lastStage || (prevTotal === 0 && p.total > 0)) {
+              lastStage = p.stage;
+              this.phaseStartedMs = Date.now();
+            }
+            prevTotal = p.total;
+            this.progress.stats.gamesFetched = baseFetched + p.itemsSoFar;
+            this.updatePhase(
+              'fetching_libraries',
+              p.stage,
+              p.completed,
+              p.total,
+              p.detail ?? provider.displayName,
+              onProgress,
+            );
+          });
           summary.gamesFetched += games.length;
           this.progress.stats.gamesFetched = summary.gamesFetched;
           for (const game of games) {
@@ -600,5 +626,43 @@ export class SyncEngine {
       this.db.updateMatchStatus(game.id, 'undone', { error: null });
     }
     return matching.length;
+  }
+
+  async removeFromWishlist(
+    appId: number,
+  ): Promise<{ appId: number; removed: boolean; wishlistCount?: number }> {
+    const session = await this.steam.getStoreSession();
+    const res = await this.steam.removeFromWishlist(session, appId);
+    this.db.removeWishlistOverlap(appId);
+    return { appId, removed: res.removed, wishlistCount: res.wishlistCount };
+  }
+
+  async removeAllWishlistOverlaps(): Promise<{
+    removed: number[];
+    failed: { appId: number; error: string }[];
+  }> {
+    const overlaps = this.db.getWishlistOverlaps();
+    const removed: number[] = [];
+    const failed: { appId: number; error: string }[] = [];
+    if (overlaps.length === 0) return { removed, failed };
+
+    const session = await this.steam.getStoreSession();
+    for (let i = 0; i < overlaps.length; i += 1) {
+      const item = overlaps[i];
+      if (i > 0 && this.steamPostDelayMs > 0) {
+        await sleep(Math.min(this.steamPostDelayMs, 400));
+      }
+      try {
+        await this.steam.removeFromWishlist(session, item.steamAppId);
+        this.db.removeWishlistOverlap(item.steamAppId);
+        removed.push(item.steamAppId);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        failed.push({ appId: item.steamAppId, error: message });
+        if (err instanceof AuthExpiredError) break;
+      }
+    }
+
+    return { removed, failed };
   }
 }

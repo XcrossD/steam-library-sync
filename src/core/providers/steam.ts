@@ -14,6 +14,7 @@ const USER_AGENT =
 
 const STEAM_USERDATA_URL = 'https://store.steampowered.com/dynamicstore/userdata/';
 const STEAM_IGNORE_URL = 'https://store.steampowered.com/recommended/ignorerecommendation/';
+const STEAM_REMOVE_WISHLIST_URL = 'https://store.steampowered.com/api/removefromwishlist';
 
 interface SteamCredentials {
   refreshToken: string;
@@ -457,5 +458,58 @@ export class SteamClient {
 
   async undoIgnore(storeSession: SteamStoreSession, appId: number): Promise<void> {
     await this.postIgnoreEndpoint(storeSession, appId, { remove: '1' });
+  }
+
+  async removeFromWishlist(
+    storeSession: SteamStoreSession,
+    appId: number,
+  ): Promise<{ removed: boolean; wishlistCount?: number }> {
+    const body = new URLSearchParams({
+      sessionid: storeSession.sessionId,
+      appid: String(appId),
+    });
+
+    let attempt = 0;
+    while (attempt < 4) {
+      attempt += 1;
+      const response = await fetch(STEAM_REMOVE_WISHLIST_URL, {
+        method: 'POST',
+        headers: {
+          Cookie: storeSession.cookieHeader,
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'User-Agent': USER_AGENT,
+          Origin: 'https://store.steampowered.com',
+          Referer: 'https://store.steampowered.com/wishlist/',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: body.toString(),
+      });
+
+      if (response.status === 429) {
+        const waitMs = 2000 * 2 ** (attempt - 1);
+        logger.warn(`Steam rate limited (429) removing wishlist app ${appId}, retrying in ${waitMs}ms`);
+        await sleep(waitMs);
+        continue;
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        throw new AuthExpiredError(
+          'steam',
+          'Steam session rejected when removing from wishlist. Please re-authenticate.',
+        );
+      }
+
+      if (!response.ok) {
+        throw new Error(`Steam removefromwishlist failed for app ${appId} (${response.status})`);
+      }
+
+      const data = (await response.json()) as { success?: boolean; wishlistCount?: number };
+      return {
+        removed: Boolean(data.success),
+        wishlistCount: data.wishlistCount,
+      };
+    }
+
+    throw new Error(`Steam rate limit persisted after retries removing wishlist app ${appId}`);
   }
 }

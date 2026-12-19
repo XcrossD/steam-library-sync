@@ -282,6 +282,30 @@ export function createServer(ctx: AppContext): express.Express {
     }
   });
 
+  // --- Wishlist Removal ---
+  app.delete('/api/wishlist/:appId', async (req, res) => {
+    const appId = Number.parseInt(req.params.appId, 10);
+    if (!Number.isFinite(appId) || appId <= 0) {
+      res.status(400).json({ error: 'Invalid appId' });
+      return;
+    }
+    try {
+      const result = await ctx.engine.removeFromWishlist(appId);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/wishlist/remove-all', async (_req, res) => {
+    try {
+      const result = await ctx.engine.removeAllWishlistOverlaps();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/steam/search', async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {

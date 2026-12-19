@@ -431,6 +431,10 @@ export class AppDatabase {
     }
   }
 
+  removeWishlistOverlap(steamAppId: number): void {
+    this.db.prepare(`DELETE FROM wishlist_overlaps WHERE steam_app_id = ?`).run(steamAppId);
+  }
+
   getWishlistOverlaps(): WishlistOverlap[] {
     const rows = this.db
       .prepare(

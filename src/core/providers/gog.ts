@@ -7,6 +7,7 @@ import {
   type OwnedGame,
   type ProviderAuthResult,
   type ProviderConnectionStatus,
+  type ProviderFetchProgress,
 } from './types.js';
 
 // Public GOG Galaxy desktop launcher OAuth client credentials (same as Heroic/Lutris/gogdl).
@@ -212,7 +213,9 @@ export class GogProvider implements LibraryProvider {
     return updated.accessToken;
   }
 
-  async fetchOwnedGames(): Promise<OwnedGame[]> {
+  async fetchOwnedGames(
+    onProgress?: (progress: ProviderFetchProgress) => void,
+  ): Promise<OwnedGame[]> {
     const token = await this.getValidAccessToken();
     const games: OwnedGame[] = [];
     let page = 1;
@@ -262,6 +265,14 @@ export class GogProvider implements LibraryProvider {
           storeUrl,
         });
       }
+
+      onProgress?.({
+        stage: 'Fetching GOG library',
+        completed: page,
+        total: totalPages,
+        itemsSoFar: games.length,
+        detail: `Page ${page} / ${totalPages} (${games.length} games)`,
+      });
 
       page += 1;
     }

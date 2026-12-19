@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Settings,
   Square,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from './api.ts';
 import { ConnectionsTab } from './components/ConnectionsTab.tsx';
@@ -41,6 +42,9 @@ export default function App() {
   const [source, setSource] = useState<'all' | 'gog' | 'epic'>('all');
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [removingWishlistId, setRemovingWishlistId] = useState<number | null>(null);
+  const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
+  const [removingAllWishlist, setRemovingAllWishlist] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; msg: string } | null>(null);
   const wasRunningRef = useRef(false);
 
@@ -134,6 +138,58 @@ export default function App() {
     } catch (err) {
       setCancelling(false);
       notify('error', err instanceof Error ? err.message : 'Failed to cancel sync');
+    }
+  };
+
+  const removeFromWishlist = async (steamAppId: number, steamName: string) => {
+    setRemovingWishlistId(steamAppId);
+    try {
+      const res = await apiRequest<{ removed: boolean; wishlistCount?: number }>(
+        `/api/wishlist/${steamAppId}`,
+        { method: 'DELETE' },
+      );
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              wishlistOverlaps: prev.wishlistOverlaps.filter((w) => w.steamAppId !== steamAppId),
+            }
+          : prev,
+      );
+      notify(
+        'success',
+        res.removed
+          ? `Removed "${steamName}" from Steam Wishlist${res.wishlistCount !== undefined ? ` (${res.wishlistCount} left)` : ''}.`
+          : `Removed "${steamName}" from overlap list.`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to remove from wishlist');
+    } finally {
+      setRemovingWishlistId(null);
+    }
+  };
+
+  const removeAllWishlist = async () => {
+    setRemovingAllWishlist(true);
+    try {
+      const res = await apiRequest<{
+        removed: number[];
+        failed: { appId: number; error: string }[];
+      }>('/api/wishlist/remove-all', { method: 'POST' });
+      setConfirmRemoveAll(false);
+      await refresh();
+      if (res.failed.length > 0) {
+        notify(
+          'error',
+          `Removed ${res.removed.length} item(s), ${res.failed.length} failed: ${res.failed[0].error}`,
+        );
+      } else {
+        notify('success', `Removed all ${res.removed.length} overlap game(s) from your Steam Wishlist.`);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to remove overlaps from wishlist');
+    } finally {
+      setRemovingAllWishlist(false);
     }
   };
 
@@ -246,27 +302,82 @@ export default function App() {
             {/* Wishlist Overlaps Alert */}
             {(status?.wishlistOverlaps.length ?? 0) > 0 && (
               <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-5">
-                <div className="flex items-center gap-2 text-amber-300">
-                  <AlertTriangle className="h-5 w-5" />
-                  <h2 className="font-semibold">
-                    Steam Wishlist Overlaps ({status!.wishlistOverlaps.length}) — You Already Own These!
-                  </h2>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-amber-300">
+                    <AlertTriangle className="h-5 w-5" />
+                    <h2 className="font-semibold">
+                      Steam Wishlist Overlaps ({status!.wishlistOverlaps.length}) — You Already Own These!
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {confirmRemoveAll ? (
+                      <>
+                        <button
+                          onClick={removeAllWishlist}
+                          disabled={removingAllWishlist}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                        >
+                          {removingAllWishlist ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                          Confirm Remove All ({status!.wishlistOverlaps.length})
+                        </button>
+                        <button
+                          onClick={() => setConfirmRemoveAll(false)}
+                          disabled={removingAllWishlist}
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmRemoveAll(true)}
+                        disabled={removingWishlistId !== null}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-rose-500/20 hover:border-rose-400/50 hover:text-rose-200 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Remove All from Wishlist
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {status!.wishlistOverlaps.map((w) => (
-                    <a
-                      key={w.steamAppId}
-                      href={`https://store.steampowered.com/app/${w.steamAppId}/`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="flex items-center justify-between rounded-lg border border-amber-500/20 bg-slate-950/60 px-3 py-2 text-sm hover:border-amber-400/50"
-                    >
-                      <span className="truncate font-medium text-white">{w.steamName}</span>
-                      <span className="ml-2 inline-flex shrink-0 items-center gap-1 text-xs text-amber-300">
-                        {w.provider.toUpperCase()} <ExternalLink className="h-3 w-3" />
-                      </span>
-                    </a>
-                  ))}
+                  {status!.wishlistOverlaps.map((w) => {
+                    const isRemoving = removingWishlistId === w.steamAppId;
+                    return (
+                      <div
+                        key={w.steamAppId}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-slate-950/60 px-3 py-2 text-sm hover:border-amber-400/50"
+                      >
+                        <a
+                          href={`https://store.steampowered.com/app/${w.steamAppId}/`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex min-w-0 flex-1 items-center justify-between gap-2"
+                        >
+                          <span className="truncate font-medium text-white">{w.steamName}</span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-amber-300">
+                            {w.provider.toUpperCase()} <ExternalLink className="h-3 w-3" />
+                          </span>
+                        </a>
+                        <button
+                          onClick={() => removeFromWishlist(w.steamAppId, w.steamName)}
+                          disabled={isRemoving || removingAllWishlist}
+                          title="Remove from Steam Wishlist"
+                          className="shrink-0 rounded-md border border-slate-700/80 p-1.5 text-slate-400 hover:border-rose-500/50 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
+                        >
+                          {isRemoving ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             )}

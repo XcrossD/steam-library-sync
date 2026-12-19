@@ -7,6 +7,7 @@ import {
   type OwnedGame,
   type ProviderAuthResult,
   type ProviderConnectionStatus,
+  type ProviderFetchProgress,
 } from './types.js';
 
 // Public Epic Games Launcher OAuth client credentials (same as Legendary/Heroic/Lutris).
@@ -307,12 +308,17 @@ export class EpicProvider implements LibraryProvider {
     return updated.accessToken;
   }
 
-  async fetchOwnedGames(): Promise<OwnedGame[]> {
+  async fetchOwnedGames(
+    onProgress?: (progress: ProviderFetchProgress) => void,
+  ): Promise<OwnedGame[]> {
     const token = await this.getValidAccessToken();
     const byNamespace = new Map<string, Set<string>>();
     let cursor: string | undefined;
+    let cursorPage = 0;
+    let seenRecords = 0;
 
     do {
+      cursorPage += 1;
       const params = new URLSearchParams({ includeMetadata: 'true' });
       if (cursor) params.set('cursor', cursor);
 
@@ -343,19 +349,55 @@ export class EpicProvider implements LibraryProvider {
           ids = new Set();
           byNamespace.set(rec.namespace, ids);
         }
-        ids.add(rec.catalogItemId);
+        if (!ids.has(rec.catalogItemId)) {
+          ids.add(rec.catalogItemId);
+          seenRecords += 1;
+        }
       }
+
+      onProgress?.({
+        stage: 'Scanning Epic Games library',
+        completed: 0,
+        total: 0,
+        itemsSoFar: seenRecords,
+        detail: `Page ${cursorPage} (${seenRecords} entitlements)`,
+      });
 
       cursor = data.responseMetadata?.nextCursor;
     } while (cursor);
 
-    const games: OwnedGame[] = [];
-    const seenIds = new Set<string>();
-
+    const batches: { namespace: string; chunk: string[] }[] = [];
     for (const [namespace, itemIdSet] of byNamespace.entries()) {
       const itemIds = Array.from(itemIdSet);
       for (let i = 0; i < itemIds.length; i += 50) {
-        const chunk = itemIds.slice(i, i + 50);
+        batches.push({ namespace, chunk: itemIds.slice(i, i + 50) });
+      }
+    }
+
+    const totalBatches = batches.length;
+    const games: OwnedGame[] = [];
+    const seenIds = new Set<string>();
+    let doneBatches = 0;
+    let nextIndex = 0;
+
+    if (totalBatches > 0) {
+      onProgress?.({
+        stage: 'Loading Epic Games catalog',
+        completed: 0,
+        total: totalBatches,
+        itemsSoFar: 0,
+        detail: `Batch 0 / ${totalBatches} (0 games)`,
+      });
+    }
+
+    const CONCURRENCY = 5;
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= totalBatches) return;
+
+        const { namespace, chunk } = batches[idx];
         const params = new URLSearchParams({
           includeDLCDetails: 'false',
           includeMainGameDetails: 'false',
@@ -367,36 +409,55 @@ export class EpicProvider implements LibraryProvider {
         }
 
         const url = `${EPIC_CATALOG_BASE}/${encodeURIComponent(namespace)}/bulk/items?${params.toString()}`;
-        const response = await fetch(url, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/json',
-            'User-Agent': EPIC_USER_AGENT,
-          },
-        });
-
-        if (!response.ok) {
-          logger.warn(`Epic catalog lookup failed for namespace ${namespace} (${response.status})`);
-          continue;
-        }
-
-        const catalogMap = await parseJsonResponse<Record<string, EpicCatalogItem>>(
-          response,
-          `Epic catalog lookup (${namespace})`,
-        );
-        for (const item of Object.values(catalogMap)) {
-          if (seenIds.has(item.id)) continue;
-          if (!isBaseGameItem(item)) continue;
-          seenIds.add(item.id);
-          games.push({
-            provider: this.id,
-            externalId: `${item.namespace}:${item.id}`,
-            title: item.title!.trim(),
-            imageUrl: pickEpicImage(item),
+        try {
+          const response = await fetch(url, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: 'application/json',
+              'User-Agent': EPIC_USER_AGENT,
+            },
           });
+
+          if (!response.ok) {
+            logger.warn(
+              `Epic catalog lookup failed for namespace ${namespace} (${response.status})`,
+            );
+          } else {
+            const catalogMap = await parseJsonResponse<Record<string, EpicCatalogItem>>(
+              response,
+              `Epic catalog lookup (${namespace})`,
+            );
+            for (const item of Object.values(catalogMap)) {
+              if (seenIds.has(item.id)) continue;
+              if (!isBaseGameItem(item)) continue;
+              seenIds.add(item.id);
+              games.push({
+                provider: this.id,
+                externalId: `${item.namespace}:${item.id}`,
+                title: item.title!.trim(),
+                imageUrl: pickEpicImage(item),
+              });
+            }
+          }
+        } catch (err) {
+          logger.warn(
+            `Epic catalog lookup error for namespace ${namespace}: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
+
+        doneBatches += 1;
+        onProgress?.({
+          stage: 'Loading Epic Games catalog',
+          completed: doneBatches,
+          total: totalBatches,
+          itemsSoFar: games.length,
+          detail: `Batch ${doneBatches} / ${totalBatches} (${games.length} games)`,
+        });
       }
-    }
+    };
+
+    const workerCount = Math.min(CONCURRENCY, totalBatches);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
     logger.info(`Fetched ${games.length} owned games from Epic Games`);
     return games;

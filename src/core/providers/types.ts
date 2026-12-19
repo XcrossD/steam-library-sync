@@ -16,6 +16,14 @@ export interface OwnedGame {
   storeUrl?: string;
 }
 
+export interface ProviderFetchProgress {
+  stage: string;
+  completed: number;
+  total: number;
+  itemsSoFar: number;
+  detail?: string;
+}
+
 export interface AuthField {
   name: string;
   label: string;
@@ -53,5 +61,5 @@ export interface LibraryProvider {
   completeAuth(input: Record<string, string>): Promise<ProviderAuthResult>;
   getStatus(): ProviderConnectionStatus;
   disconnect(): void;
-  fetchOwnedGames(): Promise<OwnedGame[]>;
+  fetchOwnedGames(onProgress?: (progress: ProviderFetchProgress) => void): Promise<OwnedGame[]>;
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, Loader2, Search, Undo2 } from 'lucide-react';
+import { ExternalLink, Loader2, Search, Trash2, Undo2 } from 'lucide-react';
 import { apiRequest } from '../api.ts';
 import type { GameItem } from '../types.ts';
 
@@ -28,6 +28,7 @@ export function LibraryTab({ onRefreshStatus, onNotify }: Props) {
   const [search, setSearch] = useState('');
   const [wishlistOnly, setWishlistOnly] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [unwishlistingId, setUnwishlistingId] = useState<number | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -62,6 +63,21 @@ export function LibraryTab({ onRefreshStatus, onNotify }: Props) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to undo Steam flag');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleUnwishlist = async (game: GameItem) => {
+    if (!game.steam_app_id) return;
+    setUnwishlistingId(game.steam_app_id);
+    try {
+      await apiRequest(`/api/wishlist/${game.steam_app_id}`, { method: 'DELETE' });
+      onNotify('success', `Removed "${game.steam_name ?? game.title}" from Steam Wishlist`);
+      await load();
+      onRefreshStatus();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to remove from Steam Wishlist');
+    } finally {
+      setUnwishlistingId(null);
     }
   };
 
@@ -177,15 +193,31 @@ export function LibraryTab({ onRefreshStatus, onNotify }: Props) {
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        {game.status === 'synced' && game.steam_app_id && (
-                          <button
-                            onClick={() => handleUndo(game)}
-                            disabled={busyId === game.id}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
-                          >
-                            <Undo2 className="h-3 w-3" /> Undo
-                          </button>
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {game.on_wishlist && game.steam_app_id && (
+                            <button
+                              onClick={() => handleUnwishlist(game)}
+                              disabled={unwishlistingId === game.steam_app_id}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 px-2.5 py-1 text-xs text-amber-200 hover:border-rose-400/50 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
+                            >
+                              {unwishlistingId === game.steam_app_id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3 w-3" />
+                              )}
+                              Unwishlist
+                            </button>
+                          )}
+                          {game.status === 'synced' && game.steam_app_id && (
+                            <button
+                              onClick={() => handleUndo(game)}
+                              disabled={busyId === game.id}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              <Undo2 className="h-3 w-3" /> Undo
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

@@ -5,7 +5,12 @@ import { AppDatabase } from '../src/core/db/database.js';
 import type { SteamMatcher } from '../src/core/matcher/steamMatcher.js';
 import type { WebhookNotifier } from '../src/core/notifications/webhook.js';
 import { ProviderRegistry } from '../src/core/providers/registry.js';
-import { AuthExpiredError, type LibraryProvider, type OwnedGame } from '../src/core/providers/types.js';
+import {
+  AuthExpiredError,
+  type LibraryProvider,
+  type OwnedGame,
+  type ProviderFetchProgress,
+} from '../src/core/providers/types.js';
 import { SyncEngine, type SteamSyncPort } from '../src/core/sync/engine.js';
 
 function createFakeProvider(
@@ -32,8 +37,15 @@ function createFakeProvider(
       updatedAt: null,
     }),
     disconnect: () => {},
-    fetchOwnedGames: async () => {
+    fetchOwnedGames: async (onProgress?: (p: ProviderFetchProgress) => void) => {
       if (games instanceof Error) throw games;
+      onProgress?.({
+        stage: `Fetching ${id.toUpperCase()} library`,
+        completed: 1,
+        total: 1,
+        itemsSoFar: games.length,
+        detail: `Page 1 / 1 (${games.length} games)`,
+      });
       return games;
     },
   };
@@ -55,6 +67,7 @@ function setupHarness(options: {
 
   const markedAppIds: number[] = [];
   const undoneAppIds: number[] = [];
+  const removedWishlistIds: number[] = [];
 
   const steam: SteamSyncPort = {
     getStatus: () => ({ connected: true }),
@@ -74,6 +87,10 @@ function setupHarness(options: {
     },
     undoIgnore: async (_s, appId) => {
       undoneAppIds.push(appId);
+    },
+    removeFromWishlist: async (_s, appId) => {
+      removedWishlistIds.push(appId);
+      return { removed: true, wishlistCount: 10 };
     },
   };
 
@@ -107,7 +124,7 @@ function setupHarness(options: {
   } as unknown as WebhookNotifier;
 
   const engine = new SyncEngine(db, registry, steam, matcher, notifier, 0);
-  return { db, engine, markedAppIds, undoneAppIds, notifier };
+  return { db, engine, markedAppIds, undoneAppIds, removedWishlistIds, notifier };
 }
 
 describe('SyncEngine', () => {
@@ -237,6 +254,48 @@ describe('SyncEngine', () => {
       const lastRun = h.db.getRecentSyncRuns(1)[0];
       expect(lastRun.status).toBe('failed');
       expect(lastRun.error_message).toBe('Cancelled by user');
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it('reports granular fetching_libraries progress and supports wishlist removal', async () => {
+    const h = setupHarness({
+      gogGames: [{ provider: 'gog', externalId: '1', title: 'Hades' }],
+      epicGames: [{ provider: 'epic', externalId: '2', title: 'Control' }],
+      wishlist: [1145360, 870780],
+      matches: {
+        Hades: { appId: 1145360, name: 'Hades', confidence: 1.0 },
+        Control: { appId: 870780, name: 'Control', confidence: 1.0 },
+      },
+    });
+
+    const fetchLabels: string[] = [];
+    try {
+      await h.engine.runSync({
+        dryRun: true,
+        onProgress: (p) => {
+          if (p.phase === 'fetching_libraries') {
+            fetchLabels.push(`${p.phaseLabel}:${p.completed}/${p.total}`);
+          }
+        },
+      });
+
+      expect(fetchLabels).toContain('Fetching GOG library:1/1');
+      expect(fetchLabels).toContain('Fetching EPIC library:1/1');
+      expect(h.db.getWishlistOverlaps()).toHaveLength(2);
+
+      // Remove one overlap
+      const single = await h.engine.removeFromWishlist(1145360);
+      expect(single.removed).toBe(true);
+      expect(h.db.getWishlistOverlaps().map((w) => w.steamAppId)).toEqual([870780]);
+
+      // Remove remaining overlap(s)
+      const all = await h.engine.removeAllWishlistOverlaps();
+      expect(all.removed).toEqual([870780]);
+      expect(all.failed).toHaveLength(0);
+      expect(h.db.getWishlistOverlaps()).toHaveLength(0);
+      expect(h.removedWishlistIds).toEqual([1145360, 870780]);
     } finally {
       h.db.close();
     }

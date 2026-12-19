@@ -125,19 +125,22 @@ program
   .action(async (opts: { dryRun?: boolean; source: string; rematch?: boolean }) => {
     const ctx = createAppContext();
     try {
-      let lastPhase = '';
+      let lastStageKey = '';
       const summary = await ctx.engine.runSync({
         dryRun: opts.dryRun,
         source: opts.source,
         rematch: opts.rematch,
         trigger: 'cli',
         onProgress: (p) => {
-          if (p.phase !== lastPhase) {
-            lastPhase = p.phase;
+          const stageKey = `${p.phase}:${p.phaseLabel}`;
+          if (stageKey !== lastStageKey) {
+            lastStageKey = stageKey;
             console.log(`→ ${p.phaseLabel}${p.total > 0 ? ` (${p.total})` : ''}`);
           } else if (
-            (p.phase === 'matching_games' || p.phase === 'syncing_steam') &&
             p.total > 0 &&
+            (p.phase === 'fetching_libraries' ||
+              p.phase === 'matching_games' ||
+              p.phase === 'syncing_steam') &&
             (p.completed % 25 === 0 || p.completed === p.total)
           ) {
             const eta = p.etaSeconds !== null ? ` • ETA ~${p.etaSeconds}s` : '';
@@ -305,6 +308,55 @@ program
     try {
       const updated = await ctx.engine.undoByAppId(appId);
       console.log(`Removed Steam ignore flag for AppID ${appId} (${updated} local record(s) updated).`);
+    } finally {
+      ctx.close();
+    }
+  });
+
+// --- wishlist ---
+const wishlistCmd = program.command('wishlist').description('Manage Steam Wishlist overlaps');
+wishlistCmd
+  .command('remove <appid>')
+  .description('Remove a game from your Steam Wishlist by AppID')
+  .action(async (rawAppId: string) => {
+    const appId = Number.parseInt(rawAppId, 10);
+    if (!Number.isFinite(appId) || appId <= 0) {
+      throw new Error('Please provide a valid numeric Steam AppID.');
+    }
+    const ctx = createAppContext();
+    try {
+      const res = await ctx.engine.removeFromWishlist(appId);
+      console.log(
+        res.removed
+          ? `Removed AppID ${appId} from Steam Wishlist.`
+          : `AppID ${appId} was not on Steam Wishlist (removed from local overlap list).`,
+      );
+    } finally {
+      ctx.close();
+    }
+  });
+
+wishlistCmd
+  .command('clean')
+  .description('Remove all detected GOG/Epic overlap games from your Steam Wishlist')
+  .action(async () => {
+    const ctx = createAppContext();
+    try {
+      const overlaps = ctx.db.getWishlistOverlaps();
+      if (overlaps.length === 0) {
+        console.log('No Steam Wishlist overlaps found.');
+        return;
+      }
+      console.log(`Removing ${overlaps.length} overlap(s) from Steam Wishlist...`);
+      const res = await ctx.engine.removeAllWishlistOverlaps();
+      console.log(`Removed: ${res.removed.length}`);
+      if (res.failed.length > 0) {
+        console.error(`Failed: ${res.failed.length}`);
+        for (const f of res.failed) {
+          console.error(`  - AppID ${f.appId}: ${f.error}`);
+        }
+        process.exitCode = 1;
+      }
     } finally {
       ctx.close();
     }
