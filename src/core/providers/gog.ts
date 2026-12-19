@@ -9,8 +9,11 @@ import {
   type ProviderConnectionStatus,
 } from './types.js';
 
-const GOG_CLIENT_ID = '46899977096215655';
+// Public GOG Galaxy desktop launcher OAuth client credentials (same as Heroic/Lutris/gogdl).
+// Override via GOG_CLIENT_ID / GOG_CLIENT_SECRET env vars if GOG ever rotates them.
+const GOG_CLIENT_ID = process.env.GOG_CLIENT_ID || '46899977096215655';
 const GOG_CLIENT_SECRET =
+  process.env.GOG_CLIENT_SECRET ||
   '9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9';
 const GOG_REDIRECT_URI = 'https://embed.gog.com/on_login_success?origin=client';
 const GOG_AUTH_URL = `https://auth.gog.com/auth?client_id=${GOG_CLIENT_ID}&redirect_uri=${encodeURIComponent(GOG_REDIRECT_URI)}&response_type=code&layout=client2`;

@@ -9,8 +9,10 @@ import {
   type ProviderConnectionStatus,
 } from './types.js';
 
-const EPIC_CLIENT_ID = '34a02cf8f4414e29b15921876da36f9a';
-const EPIC_CLIENT_SECRET = 'daafbccc737745039dffe53d94fc76cf';
+// Public Epic Games Launcher OAuth client credentials (same as Legendary/Heroic/Lutris).
+// Override via EPIC_CLIENT_ID / EPIC_CLIENT_SECRET env vars if Epic ever rotates them.
+const EPIC_CLIENT_ID = process.env.EPIC_CLIENT_ID || '34a02cf8f4414e29b15921876da36f9a';
+const EPIC_CLIENT_SECRET = process.env.EPIC_CLIENT_SECRET || 'daafbccc737745039dffe53d94fc76cf';
 const EPIC_USER_AGENT =
   'UELauncher/11.0.1-14907503+++Portal+Release-Live Windows/10.0.19041.1.256.64bit';
 const EPIC_REDIRECT_TARGET = `https://www.epicgames.com/id/api/redirect?clientId=${EPIC_CLIENT_ID}&responseType=code`;
