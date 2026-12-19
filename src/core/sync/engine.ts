@@ -7,11 +7,49 @@ import type { ProviderRegistry } from '../providers/registry.js';
 import type { SteamClient, SteamStoreSession, SteamUserData } from '../providers/steam.js';
 import { AuthExpiredError } from '../providers/types.js';
 
+export type SyncPhase =
+  | 'idle'
+  | 'steam_auth'
+  | 'fetching_libraries'
+  | 'matching_games'
+  | 'syncing_steam'
+  | 'finalizing';
+
+export interface SyncProgressStats {
+  gamesFetched: number;
+  newlyMatched: number;
+  autoMatched: number;
+  pendingReview: number;
+  unmatched: number;
+  newlySynced: number;
+  wouldSync: number;
+  ownedOnSteam: number;
+  alreadyIgnored: number;
+}
+
+export interface SyncProgress {
+  running: boolean;
+  runId: number | null;
+  dryRun: boolean;
+  phase: SyncPhase;
+  phaseLabel: string;
+  currentItem: string | null;
+  completed: number;
+  total: number;
+  percent: number;
+  startedAt: string | null;
+  elapsedMs: number;
+  etaSeconds: number | null;
+  cancelRequested: boolean;
+  stats: SyncProgressStats;
+}
+
 export interface SyncOptions {
   dryRun?: boolean;
   source?: string; // 'all' | 'gog' | 'epic' | ...
   rematch?: boolean;
   trigger?: string;
+  onProgress?: (progress: SyncProgress) => void;
 }
 
 export interface SteamSyncPort {
@@ -26,8 +64,45 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function emptyStats(): SyncProgressStats {
+  return {
+    gamesFetched: 0,
+    newlyMatched: 0,
+    autoMatched: 0,
+    pendingReview: 0,
+    unmatched: 0,
+    newlySynced: 0,
+    wouldSync: 0,
+    ownedOnSteam: 0,
+    alreadyIgnored: 0,
+  };
+}
+
+function idleProgress(): SyncProgress {
+  return {
+    running: false,
+    runId: null,
+    dryRun: false,
+    phase: 'idle',
+    phaseLabel: 'Idle',
+    currentItem: null,
+    completed: 0,
+    total: 0,
+    percent: 0,
+    startedAt: null,
+    elapsedMs: 0,
+    etaSeconds: null,
+    cancelRequested: false,
+    stats: emptyStats(),
+  };
+}
+
 export class SyncEngine {
   private running = false;
+  private cancelRequested = false;
+  private runStartedMs = 0;
+  private phaseStartedMs = 0;
+  private progress: SyncProgress = idleProgress();
 
   constructor(
     private readonly db: AppDatabase,
@@ -42,20 +117,102 @@ export class SyncEngine {
     return this.running;
   }
 
+  requestCancel(): boolean {
+    if (!this.running) return false;
+    this.cancelRequested = true;
+    this.progress.cancelRequested = true;
+    return true;
+  }
+
+  getProgress(): SyncProgress {
+    const elapsedMs = this.running && this.runStartedMs > 0 ? Date.now() - this.runStartedMs : 0;
+    let etaSeconds: number | null = null;
+    if (
+      this.running &&
+      (this.progress.phase === 'matching_games' || this.progress.phase === 'syncing_steam') &&
+      this.progress.completed > 0 &&
+      this.progress.total > this.progress.completed &&
+      this.phaseStartedMs > 0
+    ) {
+      const phaseElapsedMs = Date.now() - this.phaseStartedMs;
+      const avgMsPerItem = phaseElapsedMs / this.progress.completed;
+      const remaining = this.progress.total - this.progress.completed;
+      etaSeconds = Math.max(0, Math.round((avgMsPerItem * remaining) / 1000));
+    }
+
+    const percent =
+      this.progress.total > 0
+        ? Math.min(100, Math.round((this.progress.completed / this.progress.total) * 100))
+        : 0;
+
+    return {
+      ...this.progress,
+      percent,
+      elapsedMs,
+      etaSeconds,
+      cancelRequested: this.cancelRequested,
+      stats: { ...this.progress.stats },
+    };
+  }
+
+  private updatePhase(
+    phase: SyncPhase,
+    phaseLabel: string,
+    completed: number,
+    total: number,
+    currentItem: string | null,
+    onProgress?: (progress: SyncProgress) => void,
+  ): void {
+    if (this.progress.phase !== phase) {
+      this.phaseStartedMs = Date.now();
+    }
+    this.progress.phase = phase;
+    this.progress.phaseLabel = phaseLabel;
+    this.progress.completed = completed;
+    this.progress.total = total;
+    this.progress.currentItem = currentItem;
+    if (onProgress) {
+      onProgress(this.getProgress());
+    }
+  }
+
   async runSync(options: SyncOptions = {}): Promise<SyncRunSummary> {
     if (this.running) {
       throw new Error('A sync is already in progress. Please wait for it to finish.');
     }
 
     this.running = true;
+    this.cancelRequested = false;
+    this.runStartedMs = Date.now();
+    this.phaseStartedMs = this.runStartedMs;
+
     const settings = this.db.getSettings();
     const dryRun = options.dryRun ?? settings.dryRunDefault;
     const trigger = options.trigger ?? 'manual';
     const sourceFilter = (options.source ?? 'all').toLowerCase();
     const rematch = options.rematch ?? false;
+    const onProgress = options.onProgress;
 
     const runId = this.db.createSyncRun(trigger, dryRun);
     const startedAt = new Date().toISOString();
+
+    this.progress = {
+      running: true,
+      runId,
+      dryRun,
+      phase: 'steam_auth',
+      phaseLabel: 'Connecting to Steam & loading library/wishlist...',
+      currentItem: null,
+      completed: 0,
+      total: 0,
+      percent: 0,
+      startedAt,
+      elapsedMs: 0,
+      etaSeconds: null,
+      cancelRequested: false,
+      stats: emptyStats(),
+    };
+    onProgress?.(this.getProgress());
 
     const summary: SyncRunSummary = {
       runId,
@@ -105,11 +262,22 @@ export class SyncEngine {
           ? this.registry.getConnected()
           : this.registry.list().filter((p) => p.id === sourceFilter);
 
+      let providerIndex = 0;
       for (const provider of providers) {
+        if (this.cancelRequested) break;
+        this.updatePhase(
+          'fetching_libraries',
+          `Fetching library from ${provider.displayName}...`,
+          providerIndex,
+          providers.length,
+          provider.displayName,
+          onProgress,
+        );
         summary.providersChecked.push(provider.id);
         try {
           const games = await provider.fetchOwnedGames();
           summary.gamesFetched += games.length;
+          this.progress.stats.gamesFetched = summary.gamesFetched;
           for (const game of games) {
             this.db.upsertGame(game, normalizeTitle(game.title));
           }
@@ -123,6 +291,15 @@ export class SyncEngine {
             logger.error(`${provider.displayName} fetch failed`, err);
           }
         }
+        providerIndex += 1;
+        this.updatePhase(
+          'fetching_libraries',
+          `Fetched library from ${provider.displayName}`,
+          providerIndex,
+          providers.length,
+          provider.displayName,
+          onProgress,
+        );
       }
 
       // 3. Match unmatched / new games against Steam Store
@@ -131,41 +308,72 @@ export class SyncEngine {
       );
       const unmatchedCutoffMs = Date.now() - settings.rematchUnmatchedDays * 24 * 60 * 60 * 1000;
 
-      for (const game of allGames) {
-        const needsMatch =
+      const gamesToMatch = allGames.filter(
+        (game) =>
           game.status === null ||
           (rematch && (game.status === 'unmatched' || game.status === 'pending_review')) ||
           (game.status === 'unmatched' &&
             game.matched_at !== null &&
-            Date.parse(game.matched_at) < unmatchedCutoffMs);
+            Date.parse(game.matched_at) < unmatchedCutoffMs),
+      );
 
-        if (!needsMatch) continue;
+      let matchedCount = 0;
+      if (gamesToMatch.length > 0 && !this.cancelRequested) {
+        this.updatePhase(
+          'matching_games',
+          'Matching games on Steam Store',
+          0,
+          gamesToMatch.length,
+          gamesToMatch[0].title,
+          onProgress,
+        );
 
-        try {
-          const outcome = await this.matcher.match(game.title, settings.autoSyncConfidence);
-          this.db.saveMatch({
-            gameId: game.id,
-            steamAppId: outcome.bestMatch?.appId ?? null,
-            steamName: outcome.bestMatch?.name ?? null,
-            steamImageUrl: outcome.bestMatch?.imageUrl ?? null,
-            confidence: outcome.confidence,
-            status: outcome.status,
-            candidates: outcome.candidates,
-          });
-          summary.newlyMatched += 1;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          summary.errors.push(`Match failed for "${game.title}": ${message}`);
-          logger.warn(`Match failed for "${game.title}": ${message}`);
+        for (const game of gamesToMatch) {
+          if (this.cancelRequested) break;
+          this.progress.currentItem = game.title;
+          try {
+            const outcome = await this.matcher.match(game.title, settings.autoSyncConfidence);
+            this.db.saveMatch({
+              gameId: game.id,
+              steamAppId: outcome.bestMatch?.appId ?? null,
+              steamName: outcome.bestMatch?.name ?? null,
+              steamImageUrl: outcome.bestMatch?.imageUrl ?? null,
+              confidence: outcome.confidence,
+              status: outcome.status,
+              candidates: outcome.candidates,
+            });
+            summary.newlyMatched += 1;
+            this.progress.stats.newlyMatched = summary.newlyMatched;
+            if (outcome.status === 'auto_matched') {
+              this.progress.stats.autoMatched += 1;
+            } else if (outcome.status === 'pending_review') {
+              this.progress.stats.pendingReview += 1;
+            } else {
+              this.progress.stats.unmatched += 1;
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            summary.errors.push(`Match failed for "${game.title}": ${message}`);
+            logger.warn(`Match failed for "${game.title}": ${message}`);
+          }
+          matchedCount += 1;
+          this.updatePhase(
+            'matching_games',
+            'Matching games on Steam Store',
+            matchedCount,
+            gamesToMatch.length,
+            game.title,
+            onProgress,
+          );
         }
       }
 
-      // 4. Reload games and apply Steam flags for auto_matched / approved items
+      // 4. Reload games, compute wishlist overlaps, and apply Steam flags
       const refreshedGames = this.db.listGames();
       const overlapsMap = new Map<number, WishlistOverlap>();
+      const gamesToApply: GameWithMatch[] = [];
 
       for (const game of refreshedGames) {
-        // Track active wishlist overlaps across all matched games
         if (
           game.steam_app_id &&
           game.status !== 'skipped' &&
@@ -200,56 +408,107 @@ export class SyncEngine {
           continue;
         }
 
-        // Only process items queued for syncing (auto_matched / approved)
-        if (game.status !== 'auto_matched' && game.status !== 'approved') {
-          continue;
-        }
-        if (!game.steam_app_id) continue;
-
-        if (steamData.ownedApps.has(game.steam_app_id)) {
-          this.db.updateMatchStatus(game.id, 'owned_on_steam');
-          summary.ownedOnSteam += 1;
-          continue;
-        }
-
-        if (steamData.ignoredApps.has(game.steam_app_id)) {
-          this.db.updateMatchStatus(game.id, 'already_ignored');
-          summary.alreadyIgnored += 1;
-          continue;
-        }
-
-        if (dryRun) {
-          summary.wouldSync += 1;
-          continue;
-        }
-
-        try {
-          if (this.steamPostDelayMs > 0 && summary.newlySynced > 0) {
-            await sleep(this.steamPostDelayMs);
-          }
-          await this.steam.markPlayedOnAnotherPlatform(storeSession, game.steam_app_id);
-          const nowIso = new Date().toISOString();
-          this.db.updateMatchStatus(game.id, 'synced', { syncedToSteamAt: nowIso, error: null });
-          summary.newlySynced += 1;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.db.updateMatchStatus(game.id, game.status, { error: message });
-          if (err instanceof AuthExpiredError) {
-            summary.authErrors.push({ provider: 'steam', message });
-            await this.notifier.sendAuthExpiredAlert('steam', message);
-            break;
-          }
-          summary.errors.push(`Steam sync failed for "${game.title}" (${game.steam_app_id}): ${message}`);
+        if ((game.status === 'auto_matched' || game.status === 'approved') && game.steam_app_id) {
+          gamesToApply.push(game);
         }
       }
+
+      this.progress.stats.ownedOnSteam = summary.ownedOnSteam;
+      this.progress.stats.alreadyIgnored = summary.alreadyIgnored;
+
+      if (gamesToApply.length > 0 && !this.cancelRequested) {
+        let appliedCount = 0;
+        const applyLabel = dryRun
+          ? 'Evaluating matches against Steam library'
+          : 'Marking games on Steam as "Played on another platform"';
+
+        this.updatePhase(
+          'syncing_steam',
+          applyLabel,
+          0,
+          gamesToApply.length,
+          gamesToApply[0].title,
+          onProgress,
+        );
+
+        for (const game of gamesToApply) {
+          if (this.cancelRequested) break;
+          const appId = game.steam_app_id!;
+          this.progress.currentItem = game.title;
+
+          if (steamData.ownedApps.has(appId)) {
+            this.db.updateMatchStatus(game.id, 'owned_on_steam');
+            summary.ownedOnSteam += 1;
+            this.progress.stats.ownedOnSteam = summary.ownedOnSteam;
+          } else if (steamData.ignoredApps.has(appId)) {
+            this.db.updateMatchStatus(game.id, 'already_ignored');
+            summary.alreadyIgnored += 1;
+            this.progress.stats.alreadyIgnored = summary.alreadyIgnored;
+          } else if (dryRun) {
+            summary.wouldSync += 1;
+            this.progress.stats.wouldSync = summary.wouldSync;
+          } else {
+            try {
+              if (this.steamPostDelayMs > 0 && summary.newlySynced > 0) {
+                await sleep(this.steamPostDelayMs);
+              }
+              await this.steam.markPlayedOnAnotherPlatform(storeSession, appId);
+              const nowIso = new Date().toISOString();
+              this.db.updateMatchStatus(game.id, 'synced', { syncedToSteamAt: nowIso, error: null });
+              summary.newlySynced += 1;
+              this.progress.stats.newlySynced = summary.newlySynced;
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              this.db.updateMatchStatus(game.id, game.status!, { error: message });
+              if (err instanceof AuthExpiredError) {
+                summary.authErrors.push({ provider: 'steam', message });
+                await this.notifier.sendAuthExpiredAlert('steam', message);
+                break;
+              }
+              summary.errors.push(
+                `Steam sync failed for "${game.title}" (${appId}): ${message}`,
+              );
+            }
+          }
+
+          appliedCount += 1;
+          this.updatePhase(
+            'syncing_steam',
+            applyLabel,
+            appliedCount,
+            gamesToApply.length,
+            game.title,
+            onProgress,
+          );
+        }
+      }
+
+      // 5. Finalize & save wishlist overlaps
+      this.updatePhase(
+        'finalizing',
+        'Computing wishlist overlaps & saving summary...',
+        1,
+        1,
+        null,
+        onProgress,
+      );
 
       summary.wishlistOverlaps = Array.from(overlapsMap.values());
       this.db.replaceWishlistOverlaps(summary.wishlistOverlaps);
 
       summary.finishedAt = new Date().toISOString();
-      const status = summary.authErrors.length > 0 ? 'failed' : 'completed';
-      this.db.finishSyncRun(runId, status, summary, summary.errors[0] ?? null);
-      await this.notifier.sendSyncSummary(summary);
+      const cancelled = this.cancelRequested;
+      const status = cancelled
+        ? 'failed'
+        : summary.authErrors.length > 0
+          ? 'failed'
+          : 'completed';
+      const errorMsg = cancelled ? 'Cancelled by user' : summary.errors[0] ?? null;
+
+      this.db.finishSyncRun(runId, status, summary, errorMsg);
+      if (!cancelled) {
+        await this.notifier.sendSyncSummary(summary);
+      }
       return summary;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -260,6 +519,10 @@ export class SyncEngine {
       throw err;
     } finally {
       this.running = false;
+      this.cancelRequested = false;
+      this.runStartedMs = 0;
+      this.phaseStartedMs = 0;
+      this.progress = idleProgress();
     }
   }
 

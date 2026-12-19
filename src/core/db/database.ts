@@ -485,6 +485,20 @@ export class AppDatabase {
       .all(limit) as unknown as SyncRunRecord[];
   }
 
+  markInterruptedSyncRuns(): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE sync_runs
+         SET status = 'failed',
+             finished_at = ?,
+             error_message = 'Interrupted by server restart'
+         WHERE status = 'running'`,
+      )
+      .run(now);
+    return Number(res.changes);
+  }
+
   // --- Settings ---
 
   getSettings(): AppSettings {

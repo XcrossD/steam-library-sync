@@ -125,11 +125,25 @@ program
   .action(async (opts: { dryRun?: boolean; source: string; rematch?: boolean }) => {
     const ctx = createAppContext();
     try {
+      let lastPhase = '';
       const summary = await ctx.engine.runSync({
         dryRun: opts.dryRun,
         source: opts.source,
         rematch: opts.rematch,
         trigger: 'cli',
+        onProgress: (p) => {
+          if (p.phase !== lastPhase) {
+            lastPhase = p.phase;
+            console.log(`→ ${p.phaseLabel}${p.total > 0 ? ` (${p.total})` : ''}`);
+          } else if (
+            (p.phase === 'matching_games' || p.phase === 'syncing_steam') &&
+            p.total > 0 &&
+            (p.completed % 25 === 0 || p.completed === p.total)
+          ) {
+            const eta = p.etaSeconds !== null ? ` • ETA ~${p.etaSeconds}s` : '';
+            console.log(`  [${p.percent}%] ${p.completed}/${p.total}${eta}`);
+          }
+        },
       });
 
       console.log('\n=== Sync Summary ===');

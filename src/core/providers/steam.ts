@@ -60,44 +60,69 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseSteamCookies(cookieStrings: string[]): SteamStoreSession {
-  let steamLoginSecure = '';
-  let sessionId = '';
-  const pairs: string[] = [];
+interface ParsedCookieEntry {
+  name: string;
+  value: string;
+  domain: string;
+}
+
+function pickCookieForStore(entries: ParsedCookieEntry[], targetName: string): string {
+  const matches = entries.filter((e) => e.name === targetName && e.value.length > 0);
+  if (matches.length === 0) return '';
+
+  const priority = (domain: string): number => {
+    if (domain === 'store.steampowered.com') return 0;
+    if (domain === '.steampowered.com' || domain === 'steampowered.com') return 1;
+    if (domain === '') return 2;
+    return 99;
+  };
+
+  matches.sort((a, b) => priority(a.domain) - priority(b.domain));
+  return priority(matches[0].domain) < 99 ? matches[0].value : '';
+}
+
+export function parseSteamCookies(cookieStrings: string[]): SteamStoreSession {
+  const entries: ParsedCookieEntry[] = [];
 
   for (const raw of cookieStrings) {
-    const firstPart = raw.split(';')[0]?.trim();
+    const parts = raw.split(';').map((p) => p.trim()).filter(Boolean);
+    const firstPart = parts[0];
     if (!firstPart) continue;
     const eqIndex = firstPart.indexOf('=');
     if (eqIndex <= 0) continue;
+
     const name = firstPart.slice(0, eqIndex).trim();
     const value = firstPart.slice(eqIndex + 1).trim();
 
-    if (name === 'steamLoginSecure') {
-      steamLoginSecure = value;
-      pairs.push(`${name}=${value}`);
-    } else if (name === 'sessionid') {
-      sessionId = value;
-      pairs.push(`${name}=${value}`);
+    let domain = '';
+    for (let i = 1; i < parts.length; i += 1) {
+      const m = /^domain=(.+)$/i.exec(parts[i]);
+      if (m) {
+        domain = m[1].trim().toLowerCase();
+        break;
+      }
     }
+
+    entries.push({ name, value, domain });
   }
 
+  const steamLoginSecure = pickCookieForStore(entries, 'steamLoginSecure');
   if (!steamLoginSecure) {
     throw new AuthExpiredError(
       'steam',
-      'Steam did not return a steamLoginSecure cookie. Your refresh token may be invalid.',
+      'Steam did not return a store.steampowered.com steamLoginSecure cookie. Your refresh token may be invalid.',
     );
   }
 
+  let sessionId = pickCookieForStore(entries, 'sessionid');
   if (!sessionId) {
     sessionId = crypto.randomBytes(12).toString('hex');
-    pairs.push(`sessionid=${sessionId}`);
   }
 
   return {
     sessionId,
     steamLoginSecure,
-    cookieHeader: pairs.join('; '),
+    cookieHeader: `sessionid=${sessionId}; steamLoginSecure=${steamLoginSecure}`,
   };
 }
 

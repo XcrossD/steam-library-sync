@@ -31,6 +31,7 @@ export function createAppContext(): AppContext {
   const cipher = SecretCipher.fromEnvOrKeyfile(env.dataDir, env.encryptionKey);
   const dbPath = path.join(env.dataDir, 'sync.db');
   const db = new AppDatabase(dbPath, cipher);
+  db.markInterruptedSyncRuns();
 
   // Seed initial settings from env vars only if not yet explicitly saved
   const initialSettings = db.getSettings();

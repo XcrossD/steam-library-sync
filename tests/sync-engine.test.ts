@@ -198,4 +198,47 @@ describe('SyncEngine', () => {
       h.db.close();
     }
   });
+
+  it('reports live phases and supports graceful cancellation mid-match', async () => {
+    const h = setupHarness({
+      gogGames: [
+        { provider: 'gog', externalId: '1', title: 'Game One' },
+        { provider: 'gog', externalId: '2', title: 'Game Two' },
+        { provider: 'gog', externalId: '3', title: 'Game Three' },
+      ],
+      epicGames: [],
+      matches: {
+        'Game One': { appId: 101, name: 'Game One', confidence: 1.0 },
+        'Game Two': { appId: 102, name: 'Game Two', confidence: 1.0 },
+        'Game Three': { appId: 103, name: 'Game Three', confidence: 1.0 },
+      },
+    });
+
+    const seenPhases = new Set<string>();
+    try {
+      const summary = await h.engine.runSync({
+        dryRun: true,
+        onProgress: (p) => {
+          seenPhases.add(p.phase);
+          if (p.phase === 'matching_games' && p.completed === 1) {
+            expect(p.total).toBe(3);
+            expect(p.percent).toBe(33);
+            h.engine.requestCancel();
+          }
+        },
+      });
+
+      expect(seenPhases.has('steam_auth')).toBe(true);
+      expect(seenPhases.has('fetching_libraries')).toBe(true);
+      expect(seenPhases.has('matching_games')).toBe(true);
+      expect(summary.newlyMatched).toBe(1);
+      expect(h.engine.isRunning()).toBe(false);
+
+      const lastRun = h.db.getRecentSyncRuns(1)[0];
+      expect(lastRun.status).toBe('failed');
+      expect(lastRun.error_message).toBe('Cancelled by user');
+    } finally {
+      h.db.close();
+    }
+  });
 });

@@ -70,6 +70,7 @@ export function createServer(ctx: AppContext): express.Express {
       lastRun: recentRuns[0] ?? null,
       scheduler: ctx.scheduler.getStatus(),
       syncRunning: ctx.engine.isRunning(),
+      progress: ctx.engine.getProgress(),
     });
   });
 
@@ -157,7 +158,11 @@ export function createServer(ctx: AppContext): express.Express {
   });
 
   // --- Sync ---
-  app.post('/api/sync', async (req, res) => {
+  app.post('/api/sync', (req, res) => {
+    if (ctx.engine.isRunning()) {
+      res.status(409).json({ error: 'A sync is already in progress.' });
+      return;
+    }
     try {
       const body = z
         .object({
@@ -166,14 +171,35 @@ export function createServer(ctx: AppContext): express.Express {
           rematch: z.boolean().optional(),
         })
         .parse(req.body ?? {});
-      const summary = await ctx.engine.runSync({
-        ...body,
-        trigger: 'web',
+
+      void ctx.engine
+        .runSync({
+          ...body,
+          trigger: 'web',
+        })
+        .catch((err) => {
+          logger.error('Background sync run failed', err);
+        });
+
+      res.status(202).json({
+        started: true,
+        progress: ctx.engine.getProgress(),
       });
-      res.json(summary);
     } catch (err) {
-      res.status(409).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  app.get('/api/sync/progress', (_req, res) => {
+    res.json({
+      progress: ctx.engine.getProgress(),
+      lastRun: ctx.db.getRecentSyncRuns(1)[0] ?? null,
+    });
+  });
+
+  app.post('/api/sync/cancel', (_req, res) => {
+    const cancelling = ctx.engine.requestCancel();
+    res.json({ ok: true, cancelling });
   });
 
   app.get('/api/sync/runs', (req, res) => {

@@ -67,6 +67,41 @@ export interface SyncRunRecord {
   error_message: string | null;
 }
 
+export type SyncPhase =
+  | 'idle'
+  | 'steam_auth'
+  | 'fetching_libraries'
+  | 'matching_games'
+  | 'syncing_steam'
+  | 'finalizing';
+
+export interface SyncProgress {
+  running: boolean;
+  runId: number | null;
+  dryRun: boolean;
+  phase: SyncPhase;
+  phaseLabel: string;
+  currentItem: string | null;
+  completed: number;
+  total: number;
+  percent: number;
+  startedAt: string | null;
+  elapsedMs: number;
+  etaSeconds: number | null;
+  cancelRequested: boolean;
+  stats: {
+    gamesFetched: number;
+    newlyMatched: number;
+    autoMatched: number;
+    pendingReview: number;
+    unmatched: number;
+    newlySynced: number;
+    wouldSync: number;
+    ownedOnSteam: number;
+    alreadyIgnored: number;
+  };
+}
+
 export interface AppStatusResponse {
   providers: ProviderStatus[];
   counts: Record<string, number>;
@@ -74,6 +109,7 @@ export interface AppStatusResponse {
   lastRun: SyncRunRecord | null;
   scheduler: SchedulerStatus;
   syncRunning: boolean;
+  progress: SyncProgress;
 }
 
 export interface SteamCandidate {

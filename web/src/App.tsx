@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,23 +12,37 @@ import {
   Play,
   RefreshCw,
   Settings,
+  Square,
 } from 'lucide-react';
 import { apiRequest } from './api.ts';
 import { ConnectionsTab } from './components/ConnectionsTab.tsx';
 import { LibraryTab } from './components/LibraryTab.tsx';
 import { ReviewTab } from './components/ReviewTab.tsx';
 import { SettingsTab } from './components/SettingsTab.tsx';
-import type { AppStatusResponse, SyncRunRecord, SyncRunSummary } from './types.ts';
+import type { AppStatusResponse, SyncProgress, SyncRunRecord } from './types.ts';
 
 type TabId = 'dashboard' | 'connections' | 'reviews' | 'library' | 'settings';
+
+function formatDuration(totalSeconds: number): string {
+  const s = Math.max(0, Math.round(totalSeconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return `${m}m ${remS}s`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return `${h}h ${remM}m`;
+}
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('dashboard');
   const [status, setStatus] = useState<AppStatusResponse | null>(null);
   const [runs, setRuns] = useState<SyncRunRecord[]>([]);
   const [source, setSource] = useState<'all' | 'gog' | 'epic'>('all');
-  const [syncing, setSyncing] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; msg: string } | null>(null);
+  const wasRunningRef = useRef(false);
 
   const notify = useCallback((kind: 'success' | 'error', msg: string) => {
     setToast({ kind, msg });
@@ -36,7 +50,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 5000);
+    const t = setTimeout(() => setToast(null), 6000);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -48,6 +62,36 @@ export default function App() {
       ]);
       setStatus(statusData);
       setRuns(runsData);
+
+      const nowRunning = statusData.syncRunning;
+      if (!nowRunning) {
+        setCancelling(false);
+      }
+
+      if (wasRunningRef.current && !nowRunning) {
+        const last = runsData[0];
+        if (last?.status === 'failed' && last.error_message === 'Cancelled by user') {
+          notify('success', 'Sync cancelled. All matched games so far were saved.');
+        } else if (last?.summary) {
+          const s = last.summary;
+          if (s.authErrors.length > 0) {
+            notify('error', `Re-auth required: ${s.authErrors.map((e) => e.provider).join(', ')}`);
+          } else if (last.dry_run) {
+            notify(
+              'success',
+              `Dry run complete: ${s.wouldSync} would sync, ${s.pendingReview} need review, ${s.wishlistOverlaps.length} wishlist overlap(s).`,
+            );
+          } else {
+            notify(
+              'success',
+              `Sync complete: ${s.newlySynced} synced, ${s.wishlistOverlaps.length} wishlist overlap(s).`,
+            );
+          }
+        } else if (last?.error_message) {
+          notify('error', `Sync failed: ${last.error_message}`);
+        }
+      }
+      wasRunningRef.current = nowRunning;
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to reach API');
     }
@@ -57,35 +101,45 @@ export default function App() {
     refresh();
   }, [refresh]);
 
+  // Poll every 1s while a sync is actively running
+  useEffect(() => {
+    if (!status?.syncRunning) return;
+    const interval = setInterval(() => {
+      refresh();
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [status?.syncRunning, refresh]);
+
   const triggerSync = async (dryRun: boolean) => {
-    setSyncing(true);
+    setStarting(true);
+    setCancelling(false);
     try {
-      const summary = await apiRequest<SyncRunSummary>('/api/sync', {
+      await apiRequest<{ started: boolean; progress: SyncProgress }>('/api/sync', {
         method: 'POST',
         body: JSON.stringify({ dryRun, source }),
       });
-      if (summary.authErrors.length > 0) {
-        notify('error', `Re-auth required: ${summary.authErrors.map((e) => e.provider).join(', ')}`);
-      } else if (dryRun) {
-        notify(
-          'success',
-          `Dry run complete: ${summary.wouldSync} would sync, ${summary.pendingReview} need review.`,
-        );
-      } else {
-        notify(
-          'success',
-          `Sync complete: ${summary.newlySynced} synced, ${summary.wishlistOverlaps.length} wishlist overlap(s).`,
-        );
-      }
+      wasRunningRef.current = true;
       await refresh();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Sync failed');
+      notify('error', err instanceof Error ? err.message : 'Failed to start sync');
     } finally {
-      setSyncing(false);
+      setStarting(false);
+    }
+  };
+
+  const cancelSync = async () => {
+    setCancelling(true);
+    try {
+      await apiRequest('/api/sync/cancel', { method: 'POST' });
+    } catch (err) {
+      setCancelling(false);
+      notify('error', err instanceof Error ? err.message : 'Failed to cancel sync');
     }
   };
 
   const pendingCount = status?.counts.pending_review ?? 0;
+  const progress = status?.progress;
+  const isRunning = Boolean(status?.syncRunning);
 
   const navItems: { id: TabId; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
@@ -250,7 +304,8 @@ export default function App() {
                 <select
                   value={source}
                   onChange={(e) => setSource(e.target.value as 'all' | 'gog' | 'epic')}
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  disabled={isRunning || starting}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-50"
                 >
                   <option value="all">All Connected Stores</option>
                   <option value="gog">GOG Only</option>
@@ -258,17 +313,17 @@ export default function App() {
                 </select>
                 <button
                   onClick={() => triggerSync(true)}
-                  disabled={syncing || status?.syncRunning}
+                  disabled={isRunning || starting}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                 >
                   <Play className="h-4 w-4" /> Dry Run
                 </button>
                 <button
                   onClick={() => triggerSync(false)}
-                  disabled={syncing || status?.syncRunning}
+                  disabled={isRunning || starting}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
                 >
-                  {syncing || status?.syncRunning ? (
+                  {isRunning || starting ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <RefreshCw className="h-4 w-4" />
@@ -277,6 +332,84 @@ export default function App() {
                 </button>
               </div>
             </section>
+
+            {/* Live Progress Bar */}
+            {isRunning && progress && (
+              <section className="rounded-xl border border-sky-500/40 bg-sky-950/25 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                    <span className="font-semibold text-white">{progress.phaseLabel}</span>
+                    <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                      {progress.dryRun ? 'Dry Run' : 'Live Sync'}
+                    </span>
+                  </div>
+                  <button
+                    onClick={cancelSync}
+                    disabled={cancelling || progress.cancelRequested}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    {cancelling || progress.cancelRequested ? 'Cancelling...' : 'Cancel'}
+                  </button>
+                </div>
+
+                <div className="h-3 w-full overflow-hidden rounded-full bg-slate-800">
+                  {progress.total > 0 ? (
+                    <div
+                      className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                      style={{ width: `${Math.max(progress.percent, 2)}%` }}
+                    />
+                  ) : (
+                    <div className="h-full w-1/3 animate-pulse rounded-full bg-sky-500/80" />
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+                  <div className="truncate">
+                    {progress.total > 0 ? (
+                      <span className="font-mono font-semibold text-sky-300">
+                        {progress.percent}% ({progress.completed} / {progress.total})
+                      </span>
+                    ) : (
+                      <span className="text-sky-300">Working...</span>
+                    )}
+                    {progress.currentItem && (
+                      <span className="ml-2 text-slate-400">
+                        — Currently processing: <span className="text-slate-200">{progress.currentItem}</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 font-mono text-slate-400">
+                    <span>Elapsed: {formatDuration(progress.elapsedMs / 1000)}</span>
+                    {progress.etaSeconds !== null && (
+                      <span className="text-sky-300">~{formatDuration(progress.etaSeconds)} left</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-4 border-t border-slate-800/80 pt-2.5 text-xs text-slate-400">
+                  <span>
+                    Fetched: <strong className="text-slate-200">{progress.stats.gamesFetched}</strong>
+                  </span>
+                  <span>
+                    Matched: <strong className="text-emerald-300">{progress.stats.newlyMatched}</strong>
+                  </span>
+                  <span>
+                    Needs Review: <strong className="text-amber-300">{progress.stats.pendingReview}</strong>
+                  </span>
+                  <span>
+                    Unmatched: <strong className="text-slate-300">{progress.stats.unmatched}</strong>
+                  </span>
+                  <span>
+                    {progress.dryRun ? 'Would Sync' : 'Synced'}:{' '}
+                    <strong className="text-sky-300">
+                      {progress.dryRun ? progress.stats.wouldSync : progress.stats.newlySynced}
+                    </strong>
+                  </span>
+                </div>
+              </section>
+            )}
 
             {/* Recent Runs */}
             <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
