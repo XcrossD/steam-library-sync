@@ -1,10 +1,11 @@
 services:
   steam-library-sync:
+    image: ghcr.io/xcrossd/steam-library-sync:latest
     build: .
     container_name: steam-library-sync
     restart: unless-stopped
-    # Bound to localhost by default — use SSH tunnel or Tailscale to access remotely,
-    # or set WEB_PASSWORD if exposing on your LAN.
+    # Bound to localhost by default — access via SSH tunnel, Tailscale, or Cloudflare Tunnel.
+    # If exposing on your LAN, set WEB_PASSWORD below.
     ports:
       - "127.0.0.1:3847:3847"
     volumes:
