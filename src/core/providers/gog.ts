@@ -65,6 +65,16 @@ function extractGogCode(input: string): string {
   return trimmed;
 }
 
+async function parseJsonResponse<T>(response: Response, label: string): Promise<T> {
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(`${label} returned non-JSON response (HTTP ${response.status}): ${preview || '<empty>'}`);
+  }
+}
+
 export class GogProvider implements LibraryProvider {
   public readonly id = 'gog';
   public readonly displayName = 'GOG';
@@ -108,7 +118,7 @@ export class GogProvider implements LibraryProvider {
       headers: { Accept: 'application/json' },
     });
 
-    const data = (await response.json()) as GogTokenResponse;
+    const data = await parseJsonResponse<GogTokenResponse>(response, 'GOG token exchange');
     if (!response.ok || !data.access_token || !data.refresh_token) {
       throw new Error(
         `GOG authentication failed (${response.status}): ${data.error_description || data.error || 'Unknown error'}`,
@@ -179,7 +189,7 @@ export class GogProvider implements LibraryProvider {
       );
     }
 
-    const data = (await response.json()) as GogTokenResponse;
+    const data = await parseJsonResponse<GogTokenResponse>(response, 'GOG token refresh');
     if (!response.ok || !data.access_token) {
       throw new Error(
         `Failed to refresh GOG token (${response.status}): ${data.error_description || data.error || 'Unknown error'}`,
@@ -224,7 +234,10 @@ export class GogProvider implements LibraryProvider {
         throw new Error(`GOG library request failed on page ${page} (${response.status})`);
       }
 
-      const data = (await response.json()) as GogFilteredProductsResponse;
+      const data = await parseJsonResponse<GogFilteredProductsResponse>(
+        response,
+        `GOG library request (page ${page})`,
+      );
       totalPages = data.totalPages || 1;
 
       for (const product of data.products ?? []) {

@@ -11,6 +11,8 @@ import {
 
 const EPIC_CLIENT_ID = '34a02cf8f4414e29b15921876da36f9a';
 const EPIC_CLIENT_SECRET = 'daafbccc737745039dffe53d94fc76cf';
+const EPIC_USER_AGENT =
+  'UELauncher/11.0.1-14907503+++Portal+Release-Live Windows/10.0.19041.1.256.64bit';
 const EPIC_REDIRECT_TARGET = `https://www.epicgames.com/id/api/redirect?clientId=${EPIC_CLIENT_ID}&responseType=code`;
 const EPIC_AUTH_URL = `https://www.epicgames.com/id/login?redirectUrl=${encodeURIComponent(EPIC_REDIRECT_TARGET)}`;
 const EPIC_TOKEN_URL = 'https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token';
@@ -80,6 +82,16 @@ interface EpicCatalogItem {
 function getBasicAuthHeader(): string {
   const encoded = Buffer.from(`${EPIC_CLIENT_ID}:${EPIC_CLIENT_SECRET}`).toString('base64');
   return `Basic ${encoded}`;
+}
+
+async function parseJsonResponse<T>(response: Response, label: string): Promise<T> {
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(`${label} returned non-JSON response (HTTP ${response.status}): ${preview || '<empty>'}`);
+  }
 }
 
 function extractEpicCode(input: string): string {
@@ -170,11 +182,12 @@ export class EpicProvider implements LibraryProvider {
         Authorization: getBasicAuthHeader(),
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
+        'User-Agent': EPIC_USER_AGENT,
       },
       body: body.toString(),
     });
 
-    const data = (await response.json()) as EpicTokenResponse;
+    const data = await parseJsonResponse<EpicTokenResponse>(response, 'Epic token exchange');
     if (!response.ok || !data.access_token || !data.refresh_token || !data.account_id) {
       throw new Error(
         `Epic authentication failed (${response.status}): ${data.errorMessage || data.errorCode || 'Unknown error'}`,
@@ -250,6 +263,7 @@ export class EpicProvider implements LibraryProvider {
         Authorization: getBasicAuthHeader(),
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
+        'User-Agent': EPIC_USER_AGENT,
       },
       body: body.toString(),
     });
@@ -261,7 +275,7 @@ export class EpicProvider implements LibraryProvider {
       );
     }
 
-    const data = (await response.json()) as EpicTokenResponse;
+    const data = await parseJsonResponse<EpicTokenResponse>(response, 'Epic token refresh');
     if (!response.ok || !data.access_token || !data.refresh_token) {
       throw new Error(
         `Failed to refresh Epic token (${response.status}): ${data.errorMessage || data.errorCode || 'Unknown error'}`,
@@ -304,6 +318,7 @@ export class EpicProvider implements LibraryProvider {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
+          'User-Agent': EPIC_USER_AGENT,
         },
       });
 
@@ -317,7 +332,7 @@ export class EpicProvider implements LibraryProvider {
         throw new Error(`Epic library request failed (${response.status})`);
       }
 
-      const data = (await response.json()) as EpicLibraryResponse;
+      const data = await parseJsonResponse<EpicLibraryResponse>(response, 'Epic library request');
       for (const rec of data.records ?? []) {
         if (!rec.namespace || !rec.catalogItemId) continue;
         if (rec.namespace === 'ue') continue; // Skip Unreal Engine assets
@@ -354,6 +369,7 @@ export class EpicProvider implements LibraryProvider {
           headers: {
             Authorization: `Bearer ${token}`,
             Accept: 'application/json',
+            'User-Agent': EPIC_USER_AGENT,
           },
         });
 
@@ -362,7 +378,10 @@ export class EpicProvider implements LibraryProvider {
           continue;
         }
 
-        const catalogMap = (await response.json()) as Record<string, EpicCatalogItem>;
+        const catalogMap = await parseJsonResponse<Record<string, EpicCatalogItem>>(
+          response,
+          `Epic catalog lookup (${namespace})`,
+        );
         for (const item of Object.values(catalogMap)) {
           if (seenIds.has(item.id)) continue;
           if (!isBaseGameItem(item)) continue;
